@@ -1,0 +1,64 @@
+DEFAULT_WATER_PROBABILITY_LEVEL = 0.5
+DEFAULT_UPSAMPLE = 3
+DEFAULT_CLOUD_EXCLUSION_BUFFER_PX = 0
+DEFAULT_COMPARISON_MIN_SHORELINE_LENGTH_PX = 40
+DEFAULT_COMPARISON_PRUNE_SIGMA = 30
+DEFAULT_COMPARISON_CLOUD_EDGE_FILTER = {
+    "enabled": True,
+    "max_segment_points": 180,
+    "edge_distance_px": 3.0,
+    "min_edge_ratio": 0.45,
+}
+
+DEFAULT_SLOPE_LOGIT_CONFIG = {
+    "enabled": False,
+    "weight": 0.5,
+    "slope_threshold_deg": 18.0,
+    "elevation_threshold_m": 8.0,
+    "max_penalty": 4.0,
+}
+
+DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
+    "enabled": False,
+    "tide_method": "pyTMD",
+    "target_datum_m": 0.0,
+    "reference_tide_normalization_enabled": True,
+    "min_slope_percent": 1.0,
+    "max_shift_m": 250.0,
+    "max_reference_elevation_m": 20.0,
+    "shift_smoothing_sigma_vertices": 3.0,
+}
+
+DEFAULT_TEMPORAL_REFERENCE_CONFIG = {
+    "max_reference_tide_delta_m": 1.0,
+}
+
+DEFAULT_SHORELINE_REFINEMENT_CONFIG = {
+    "enabled": False,
+    "simplify_tolerance_px": 1.0,
+    "smoothing_sigma": 1.0,
+    "clear_anchor_enabled": True,
+    "clear_anchor_max_distance_px": 6.0,
+    "clear_anchor_strength": 0.85,
+    "clear_anchor_cloud_buffer_px": 5,
+    "final_regularization_clear_anchor_cloud_buffer_px": 12,
+    "final_regularization_clear_guard_enabled": True,
+    "final_regularization_max_clear_anchor_mae_px": 7.5,
+    "final_regularization_max_clear_anchor_mae_increase_px": 4.0,
+    "final_regularization_reference_alignment_slack_px": 0.25,
+    "final_regularization_min_reference_alignment_improvement_px": 1.0,
+    "min_points": 16,
+    "min_output_points": 8,
+    "max_join_gap_m": 180.0,
+    "max_join_angle_deg": 75.0,
+    "min_cloud_bridge_ratio": 0.25,
+    "bridge_step_px": 1.0,
+    "adaptive_join_enabled": True,
+    "adaptive_join_percentile": 90.0,
+    "adaptive_join_scale": 1.1,
+    "max_adaptive_join_gap_m": 1200.0,
+    "reconstructed_max_join_angle_deg": 105.0,
+    "reconstructed_min_cloud_bridge_ratio": 0.05,
+}
+
+DEFAULT_AOI_GEOJSON = {"type":"Polygon","coordinates":[[[108.347168,16.039877],[108.099976,16.039877],[108.099976,16.186317],[108.347168,16.186317],[108.347168,16.039877]]]}

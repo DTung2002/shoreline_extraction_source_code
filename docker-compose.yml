@@ -1,0 +1,40 @@
+services:
+  shoreline:
+    build:
+      context: .
+    image: tung02/shoreline-extraction:latest
+    env_file:
+      - .env.copernicus
+    dns:
+      - 8.8.8.8
+    volumes:
+      - ./data/output:/app/data/output
+      - ./data/dem:/app/data/dem
+    command:
+      - --date
+      - "${TARGET_DATE:-2026-03-22}"
+      - --reference-date
+      - "${REFERENCE_DATE:-2026-03-02}"
+      - --dem-path
+      - "/app/data/dem/${DEM_FILENAME:-danang_dem.tif}"
+      - --enable-tidal-correction
+      - --memory-profile
+      - "${MEMORY_PROFILE:-2.5gb}"
+    restart: "no"
+
+  shoreline_tidal_test:
+    build:
+      context: .
+    image: tung02/shoreline-extraction:latest
+    env_file:
+      - .env.copernicus
+    dns:
+      - 8.8.8.8
+    volumes:
+      - ./data/output:/app/data/output
+      - ./data/dem:/app/data/dem
+    entrypoint:
+      - python
+      - -m
+      - src.pipeline.test_tidal_correction
+    restart: "no"

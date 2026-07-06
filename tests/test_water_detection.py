@@ -1,0 +1,2415 @@
+import logging
+import json
+from types import SimpleNamespace
+
+import numpy as np
+from shapely.geometry import MultiLineString, Polygon
+
+import src.pipeline.run_water_detection as run_water_detection
+from src.io.stac_search import get_band_asset_urls
+from src.pipeline.demo_outputs import save_rgb_png, write_phase_dashboard
+from src.analysis.visualize import _format_overview_panel_title
+from src.evaluation.geometry_metrics import hausdorff_distance
+from src.evaluation.multi_baseline import (
+    build_multi_baseline_results,
+    compute_multi_baseline_agreement,
+)
+from src.evaluation.transect_metrics import create_perpendicular_transects
+from src.features.indices import compute_ndwi
+from src.model.probability import compute_probability, compute_slope_logit_penalty
+from src.pipeline.run_water_detection import (
+    _load_temporal_reference_result,
+    select_recommended_shoreline,
+)
+from src.preprocessing.masking import build_clear_mask
+from src.postprocess.tidal_datum_correction import (
+    apply_tidal_datum_correction,
+    apply_tidal_level_normalization,
+)
+from src.postprocess.smooth import densify_line, refine_shorelines
+from src.shoreline.levelset import extract_shoreline
+from src.water_detection.orchestrator import (
+    _accept_candidate_by_reference_shape,
+    _apply_clear_observation_anchor_to_result,
+    _apply_temporal_reference_guide,
+    _bridge_shorelines_with_guide,
+    _extend_shoreline_endpoints_to_image_boundary,
+    _preserve_observed_clear_shorelines,
+    _regularize_cloud_backfilled_shorelines,
+    _regularize_cloud_near_closed_loops,
+    _regularize_cloud_reference_detours,
+    _regularize_high_elevation_temporal_shoreline,
+    run_method_suite,
+    save_method_artifacts,
+)
+from src.water_detection.workflows import (
+    _filter_cloud_edge_noise,
+    run_probability_water_detection,
+)
+
+
+def test_compute_ndwi_masked():
+    green = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=float)
+    nir = np.array([[1.0, 1.0], [4.0, 4.0]], dtype=float)
+    mask = np.array([[True, False], [True, False]])
+
+    ndwi = compute_ndwi(green, nir, mask=mask)
+    assert np.all(ndwi[~mask] == -1.0)
+    assert ndwi[0, 0] > ndwi[1, 0]
+
+
+def test_compute_ndwi_uint16_does_not_overflow():
+    green = np.array([[1200, 1400]], dtype=np.uint16)
+    nir = np.array([[3600, 1000]], dtype=np.uint16)
+
+    ndwi = compute_ndwi(green, nir)
+
+    assert np.all(np.isfinite(ndwi))
+    assert np.isclose(ndwi[0, 0], -0.5)
+    assert np.isclose(ndwi[0, 1], (1400.0 - 1000.0) / (1400.0 + 1000.0))
+
+
+def test_extract_shoreline_drops_isolated_water():
+    prob_map = np.zeros((20, 20), dtype=float)
+    prob_map[1:8, 1:8] = 1.0
+    prob_map[12:18, 12:18] = 1.0
+
+    contours = extract_shoreline(
+        prob_map,
+        level=0.5,
+        min_area=1,
+        max_segments=10,
+        min_length=1,
+        closing_size=1,
+    )
+    assert len(contours) == 0
+
+
+def test_extract_shoreline_border_ocean_detected():
+    prob_map = np.zeros((80, 80), dtype=float)
+    prob_map[40:, :] = 1.0
+    land_mask = np.zeros((80, 80), dtype=bool)
+    land_mask[:40, :] = True
+
+    contours = extract_shoreline(
+        prob_map,
+        land_mask=land_mask,
+        level=0.5,
+        min_area=1,
+        min_length=1,
+        closing_size=1,
+        prune_sigma=0,
+    )
+
+    assert len(contours) >= 1
+
+
+def test_extract_shoreline_never_returns_points_inside_exclusion_mask():
+    prob_map = np.zeros((120, 180), dtype=float)
+    prob_map[60:, :] = 1.0
+    land_mask = np.zeros_like(prob_map, dtype=bool)
+    land_mask[:60, :] = True
+    exclusion_mask = np.zeros_like(prob_map, dtype=bool)
+    exclusion_mask[55:66, 80:100] = True
+
+    contours = extract_shoreline(
+        prob_map,
+        land_mask=land_mask,
+        level=0.5,
+        min_area=1,
+        min_length=1,
+        closing_size=1,
+        prune_sigma=0,
+        exclusion_mask=exclusion_mask,
+        exclusion_buffer_px=0,
+    )
+
+    assert contours
+    for segment in contours:
+        cols = np.clip(np.rint(segment[:, 0]).astype(int), 0, exclusion_mask.shape[1] - 1)
+        rows = np.clip(np.rint(segment[:, 1]).astype(int), 0, exclusion_mask.shape[0] - 1)
+        assert not exclusion_mask[rows, cols].any()
+
+
+def test_extract_shoreline_drops_interior_ocean_contours_without_land_support():
+    prob_map = np.ones((30, 30), dtype=float)
+    prob_map[:, :10] = 0.0
+    prob_map[10:20, 18:26] = 0.0
+    land_mask = np.zeros((30, 30), dtype=bool)
+    land_mask[:, :10] = True
+
+    contours = extract_shoreline(
+        prob_map,
+        land_mask=land_mask,
+        level=0.5,
+        min_area=1,
+        min_length=1,
+        closing_size=1,
+    )
+
+    assert len(contours) == 1
+
+
+def test_densify_line_accepts_multiline_input():
+    line = MultiLineString(
+        [
+            [(0, 0), (1, 0)],
+            [(0, 0), (3, 0)],
+        ]
+    )
+
+    dense = densify_line(line, factor=3)
+
+    assert dense is not None
+    assert dense.length > 0
+
+
+def test_geometry_metrics_accept_polygon_ground_truth():
+    pred = MultiLineString([[(0, 0), (1, 0)]])
+    target = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+
+    distance = hausdorff_distance(pred, target)
+
+    assert distance >= 0
+
+
+def test_clear_mask_keeps_bright_sand_and_urban_surfaces_clear():
+    b02 = np.full((1, 9), 0.08, dtype=np.float32)
+    b03 = np.full((1, 9), 0.08, dtype=np.float32)
+    b04 = np.full((1, 9), 0.08, dtype=np.float32)
+    nir = np.full((1, 9), 0.10, dtype=np.float32)
+    swir = np.full((1, 9), 0.08, dtype=np.float32)
+    b02[0, 0], b03[0, 0], b04[0, 0], nir[0, 0], swir[0, 0] = 0.36, 0.35, 0.34, 0.42, 0.30
+    b02[0, 8], b03[0, 8], b04[0, 8], nir[0, 8], swir[0, 8] = 0.30, 0.35, 0.40, 0.34, 0.52
+
+    clear = build_clear_mask(b02, b03, b04, nir, swir)
+
+    assert not clear[0, 0]
+    assert clear[0, 8]
+
+
+def test_probability_workflow_returns_metadata():
+    prob = np.zeros((600, 600), dtype=np.float32)
+    prob[300:, :] = 1.0
+    land_mask = np.zeros((600, 600), dtype=bool)
+    land_mask[:300, :] = True
+
+    result = run_probability_water_detection(
+        {
+            "prob": prob,
+            "land_mask": land_mask,
+        },
+        upsample=1,
+    )
+
+    assert result["method"] == "water_probability"
+    assert result["display_range"] == (0.0, 1.0)
+    assert len(result["shorelines"]) >= 1
+
+
+def test_probability_workflow_does_not_draw_shoreline_inside_cloud_mask():
+    height, width = 800, 1400
+    clear_mask = np.ones((height, width), dtype=bool)
+    clear_mask[392:408, 680:720] = False
+    nodata_mask = np.zeros((height, width), dtype=bool)
+    land_mask = np.zeros((height, width), dtype=bool)
+    land_mask[:400, :] = True
+
+    prob = np.zeros((height, width), dtype=np.float32)
+    prob[400:, :] = 1.0
+    scene_inputs = {
+        "prob": prob,
+        "prob_observed": prob,
+        "clear_mask": clear_mask,
+        "nodata_mask": nodata_mask,
+        "land_mask": land_mask,
+    }
+
+    result = run_probability_water_detection(scene_inputs, upsample=1)
+    assert result["shorelines"]
+    assert result["postprocess"]["cloud_exclusion"]["applied"]
+    for segment in result["shorelines"]:
+        cols = np.clip(np.rint(segment[:, 0]).astype(int), 0, width - 1)
+        rows = np.clip(np.rint(segment[:, 1]).astype(int), 0, height - 1)
+        assert clear_mask[rows, cols].all()
+
+
+def test_build_multi_baseline_results_produces_independent_baselines():
+    height, width = 160, 220
+    b03 = np.zeros((height, width), dtype=np.float32)
+    nir = np.zeros((height, width), dtype=np.float32)
+    swir = np.zeros((height, width), dtype=np.float32)
+
+    b03[:80, :] = 0.08
+    nir[:80, :] = 0.02
+    swir[:80, :] = 0.01
+    b03[80:, :] = 0.05
+    nir[80:, :] = 0.20
+    swir[80:, :] = 0.22
+
+    clear_mask = np.ones((height, width), dtype=bool)
+    nodata_mask = np.zeros((height, width), dtype=bool)
+    land_mask = np.zeros((height, width), dtype=bool)
+    land_mask[80:, :] = True
+    prob = np.where(np.arange(height)[:, None] < 80, 1.0, 0.0).astype(np.float32)
+
+    scene_inputs = {
+        "b03": b03,
+        "nir": nir,
+        "swir": swir,
+        "ndwi": compute_ndwi(b03, nir, mask=clear_mask),
+        "mndwi": (b03 - swir) / (b03 + swir + 1e-6),
+        "prob": prob,
+        "prob_observed": prob.copy(),
+        "clear_mask": clear_mask,
+        "nodata_mask": nodata_mask,
+        "land_mask": land_mask,
+    }
+
+    baselines = build_multi_baseline_results(scene_inputs)
+
+    assert len(baselines) == 4
+    assert {item.key for item in baselines} == {
+        "ndwi_otsu",
+        "mndwi_otsu",
+        "mndwi_fixed_zero",
+        "awei_otsu",
+    }
+    assert all(item.result["shorelines"] for item in baselines)
+
+
+def test_multi_baseline_agreement_prefers_consensus_aligned_candidate():
+    profile = {
+        "transform": type(
+            "Transform",
+            (),
+            {
+                "__mul__": lambda self, xy: (float(xy[0]) * 10.0, float(xy[1]) * 10.0),
+            },
+        )(),
+        "crs": "EPSG:32648",
+    }
+    baseline = MultiLineString([[(0.0, 800.0), (2000.0, 800.0)]])
+    transects = create_perpendicular_transects(
+        baseline.geoms[0],
+        spacing_meters=200.0,
+        length_meters=1200.0,
+        crs=profile["crs"],
+    )
+
+    def _segment(y_m):
+        y_px = y_m / 10.0
+        return [np.array([[0.0, y_px], [200.0, y_px]], dtype=np.float32)]
+
+    candidate = {"shorelines": _segment(800.0)}
+    baseline_results = [
+        type("Baseline", (), {"key": "b1", "label": "Baseline 1", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(790.0)}})(),
+        type("Baseline", (), {"key": "b2", "label": "Baseline 2", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(800.0)}})(),
+        type("Baseline", (), {"key": "b3", "label": "Baseline 3", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(810.0)}})(),
+    ]
+
+    metrics = compute_multi_baseline_agreement(
+        candidate,
+        baseline_results,
+        profile=profile,
+        transects_gdf=transects,
+    )
+
+    proposed = next(row for row in metrics["rows"] if row["method_key"] == "proposed_full_pipeline")
+    assert metrics["available"]
+    assert metrics["baseline_count"] == 3
+    assert proposed["mean_distance_to_consensus_m"] <= 1.0
+
+
+def test_cloud_edge_noise_filter_drops_short_segments_next_to_clouds():
+    exclusion_mask = np.zeros((80, 120), dtype=bool)
+    exclusion_mask[20:60, 50:70] = True
+    near_cloud = np.array([[70.0, float(row)] for row in range(25, 65)], dtype=np.float32)
+    open_coast = np.array([[10.0, float(row)] for row in range(10, 75)], dtype=np.float32)
+
+    filtered, metadata = _filter_cloud_edge_noise(
+        [near_cloud, open_coast],
+        exclusion_mask,
+        config={
+            "enabled": True,
+            "max_segment_points": 80,
+            "edge_distance_px": 3.0,
+            "min_edge_ratio": 0.4,
+        },
+    )
+
+    assert metadata["dropped_segments"] == 1
+    assert len(filtered) == 1
+    assert np.array_equal(filtered[0], open_coast)
+
+
+def test_method_suite_reconstructs_probability_only(monkeypatch):
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.run_probability_water_detection",
+        lambda scene_inputs, upsample=1: {
+            "method": "water_probability",
+            "shorelines": [],
+            "display_field": scene_inputs["prob"],
+        },
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.run_reconstructed_water_detection",
+        lambda **kwargs: {
+            "method": kwargs["method_name"],
+            "shorelines": [],
+            "display_field": kwargs["scene_inputs"]["prob"],
+        },
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_timestamp",
+        lambda safe_path: None,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_location",
+        lambda profile: (0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.detect_shoreline_gap_regions",
+        lambda water_mask, clear_mask: {"gap_mask": np.zeros_like(water_mask, dtype=bool)},
+    )
+
+    scene_inputs = {
+        "prob": np.zeros((8, 8), dtype=np.float32),
+        "clear_mask": np.zeros((8, 8), dtype=bool),
+        "profile": {"width": 8, "height": 8},
+    }
+
+    results = run_method_suite(
+        scene_inputs,
+        enable_reconstruction=True,
+        safe_path="S2A_MSIL2A_20240101T000000_N0000_R000_T00XXX_20240101T000000.SAFE",
+        reconstruction_config={"dem_weight": 0.0},
+    )
+
+    assert set(results) == {
+        "water_probability",
+        "water_probability_reconstructed",
+    }
+
+
+def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
+    baseline = np.column_stack(
+        [
+            np.linspace(5.0, 75.0, 700, dtype=np.float32),
+            np.full(700, 20.0, dtype=np.float32),
+        ]
+    )
+
+    def fake_probability(scene_inputs, upsample=1):
+        return {
+            "method": "water_probability",
+            "shorelines": [baseline],
+            "display_field": scene_inputs["prob"],
+            "display_label": "Water Probability Map",
+            "display_range": (0.0, 1.0),
+            "title": "Water Probability Workflow",
+            "postprocess": {},
+        }
+
+    def fake_temporal_guide(results, scene_inputs, reference_result=None, **kwargs):
+        target_method = kwargs.get("target_method") or "water_probability"
+        updated = dict(results[target_method])
+        postprocess = dict(updated.get("postprocess") or {})
+        metadata_key = kwargs.get("metadata_key", "temporal_reference_guide")
+        postprocess[metadata_key] = {
+            "applied": True,
+            "output_segments": len(updated.get("shorelines", [])),
+        }
+        updated["postprocess"] = postprocess
+        results = dict(results)
+        results[target_method] = updated
+        return results
+
+    def fake_refine(shorelines, **kwargs):
+        return {
+            "shorelines": [np.asarray(shorelines[0], dtype=np.float32)[:10]],
+            "metadata": {
+                "applied": True,
+                "output_segments": 1,
+            },
+        }
+
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.run_probability_water_detection",
+        fake_probability,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator._apply_temporal_reference_guide",
+        fake_temporal_guide,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.refine_shorelines",
+        fake_refine,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_timestamp",
+        lambda safe_path: None,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_location",
+        lambda profile: (0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.validate_tide_data",
+        lambda timestamp, location, method="pyTMD": {
+            "valid": True,
+            "tide_level": 0.2,
+            "warning": None,
+        },
+    )
+
+    scene_inputs = {
+        "prob": np.zeros((80, 80), dtype=np.float32),
+        "clear_mask": np.ones((80, 80), dtype=bool),
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [baseline.copy()],
+    }
+
+    results = run_method_suite(
+        scene_inputs,
+        enable_reconstruction=False,
+        safe_path="S2A_MSIL2A_20240101T000000_N0000_R000_T00XXX_20240101T000000.SAFE",
+        temporal_reference_result=reference_result,
+        shoreline_refinement_config={"enabled": True},
+    )
+
+    temporal = results["water_probability_temporal"]
+    refinement = temporal["postprocess"]["shoreline_refinement"]
+    assert refinement["applied"]
+    assert temporal["postprocess"]["final_output_segments"] == 1
+
+
+def test_run_method_suite_uses_classic_reconstruction_by_default(monkeypatch):
+    baseline = np.array([[5.0, 20.0], [75.0, 20.0]], dtype=np.float32)
+    temporal = {
+        "method": "water_probability_temporal",
+        "shorelines": [baseline + np.array([0.0, 1.0], dtype=np.float32)],
+        "display_field": np.zeros((80, 80), dtype=np.float32),
+        "display_label": "Temporal-guided Water Probability Map",
+        "display_range": (0.0, 1.0),
+        "title": "Water Probability Workflow + Temporal reference morphology",
+        "postprocess": {"temporal_reference_guide": {"applied": True}},
+    }
+    called = {"classic": False}
+
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.run_probability_water_detection",
+        lambda scene_inputs, upsample=1: {
+            "method": "water_probability",
+            "shorelines": [baseline],
+            "display_field": scene_inputs["prob"],
+            "display_label": "Water Probability Map",
+            "display_range": (0.0, 1.0),
+            "title": "Water Probability Workflow",
+            "postprocess": {},
+        },
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator._build_temporal_probability_candidate",
+        lambda *args, **kwargs: temporal,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_timestamp",
+        lambda safe_path: None,
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.infer_scene_location",
+        lambda profile: (0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.detect_shoreline_gap_regions",
+        lambda water_mask, clear_mask: {"gap_mask": np.zeros_like(water_mask, dtype=bool)},
+    )
+
+    def fake_reconstruction(**kwargs):
+        called["classic"] = True
+        return {
+            "method": "water_probability_reconstructed",
+            "shorelines": [baseline + np.array([0.0, 2.0], dtype=np.float32)],
+            "display_field": kwargs["source_field"],
+            "display_label": kwargs["display_label"],
+            "display_range": (0.0, 1.0),
+            "title": kwargs["title_prefix"],
+            "reconstruction": {"high_uncertainty": False},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+            "reconstruction_mode": "classic_cloud_reconstruction",
+        }
+
+    monkeypatch.setattr(
+        "src.water_detection.orchestrator.run_reconstructed_water_detection",
+        fake_reconstruction,
+    )
+
+    scene_inputs = {
+        "prob": np.zeros((80, 80), dtype=np.float32),
+        "clear_mask": np.zeros((80, 80), dtype=bool),
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+
+    results = run_method_suite(
+        scene_inputs,
+        enable_reconstruction=True,
+        safe_path="S2A_MSIL2A_20240101T000000_N0000_R000_T00XXX_20240101T000000.SAFE",
+        reconstruction_config={"dem_weight": 0.0},
+    )
+
+    assert called["classic"]
+    assert results["water_probability_reconstructed"]["reconstruction_mode"] == "classic_cloud_reconstruction"
+
+
+def test_slope_penalty_only_hits_steep_high_terrain():
+    ndwi = np.full((2, 2), 0.3, dtype=np.float32)
+    mndwi = np.full((2, 2), 0.2, dtype=np.float32)
+    slope_deg = np.array([[30.0, 30.0], [10.0, 25.0]], dtype=np.float32)
+    elevation = np.array([[15.0, 2.0], [15.0, 15.0]], dtype=np.float32)
+
+    penalty = compute_slope_logit_penalty(
+        slope_deg,
+        elevation=elevation,
+        weight=0.5,
+        slope_threshold_deg=18.0,
+        elevation_threshold_m=8.0,
+        max_penalty=4.0,
+        slope_in_degrees=True,
+    )
+    prob_with_penalty = compute_probability(
+        ndwi,
+        mndwi,
+        slope=slope_deg,
+        elevation=elevation,
+        slope_penalty_weight=0.5,
+        slope_threshold_deg=18.0,
+        elevation_threshold_m=8.0,
+        max_slope_penalty=4.0,
+        slope_in_degrees=True,
+    )
+    prob_without_penalty = compute_probability(ndwi, mndwi)
+
+    assert penalty[0, 0] > 0.0
+    assert penalty[0, 1] == 0.0
+    assert penalty[1, 0] == 0.0
+    assert penalty[1, 1] > 0.0
+    assert prob_with_penalty[0, 0] < prob_without_penalty[0, 0]
+    assert np.isclose(prob_with_penalty[0, 1], prob_without_penalty[0, 1])
+
+
+def test_compute_probability_uses_mndwi_as_primary_core():
+    ndwi_low = np.full((2, 2), -0.4, dtype=np.float32)
+    ndwi_high = np.full((2, 2), 0.8, dtype=np.float32)
+    mndwi = np.full((2, 2), 0.2, dtype=np.float32)
+
+    prob_low_ndwi = compute_probability(ndwi_low, mndwi)
+    prob_high_ndwi = compute_probability(ndwi_high, mndwi)
+    prob_fallback = compute_probability(ndwi_low, None)
+
+    assert np.allclose(prob_low_ndwi, prob_high_ndwi)
+    assert np.all(prob_low_ndwi > prob_fallback)
+
+
+def test_tidal_datum_correction_moves_high_tide_shoreline_seaward():
+    shoreline = [np.array([[40.0, 49.0], [60.0, 49.0], [80.0, 49.0]], dtype=np.float32)]
+    dem = np.zeros((120, 120), dtype=np.float32)
+    for row in range(dem.shape[0]):
+        dem[row, :] = (row - 50) * 0.1
+
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    corrected = apply_tidal_datum_correction(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        tide_level=1.0,
+        target_datum_m=0.0,
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+    )
+
+    shifted = corrected["shorelines"][0]
+    assert corrected["metadata"]["applied"]
+    assert corrected["metadata"]["morphological_warping"]["enabled"]
+    assert not corrected["metadata"]["morphological_warping"]["translation_only"]
+    assert corrected["metadata"]["mean_abs_shift_m"] > 0.0
+    assert np.all(shifted[:, 1] < shoreline[0][:, 1])
+
+
+def test_tidal_datum_correction_smooths_sawtooth_shift_profile():
+    shoreline = [np.array([[float(col), 50.0] for col in range(10, 90)], dtype=np.float32)]
+    dem = np.zeros((120, 120), dtype=np.float32)
+    for col in range(dem.shape[1]):
+        slope_coeff = 0.02 if col % 2 == 0 else 0.20
+        for row in range(dem.shape[0]):
+            dem[row, col] = (row - 50) * slope_coeff
+
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    raw = apply_tidal_datum_correction(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        tide_level=1.0,
+        target_datum_m=0.0,
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+        shift_smoothing_sigma_vertices=0.0,
+    )
+    smoothed = apply_tidal_datum_correction(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        tide_level=1.0,
+        target_datum_m=0.0,
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+        shift_smoothing_sigma_vertices=3.0,
+    )
+
+    raw_shift = raw["shorelines"][0][:, 1] - shoreline[0][:, 1]
+    smoothed_shift = smoothed["shorelines"][0][:, 1] - shoreline[0][:, 1]
+
+    assert smoothed["metadata"]["shift_profile_smoothed"]
+    assert np.std(np.diff(smoothed_shift)) < np.std(np.diff(raw_shift))
+
+
+def test_tidal_level_normalization_aligns_reference_to_target_tide():
+    shoreline = [np.array([[40.0, 49.0], [60.0, 49.0], [80.0, 49.0]], dtype=np.float32)]
+    dem = np.zeros((120, 120), dtype=np.float32)
+    for row in range(dem.shape[0]):
+        dem[row, :] = (row - 50) * 0.1
+
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    normalized = apply_tidal_level_normalization(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        source_level_m=1.0,
+        target_level_m=0.4,
+        normalization_stage="reference_to_target_tide",
+        normalization_target_label="target scene water level",
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+    )
+
+    shifted = normalized["shorelines"][0]
+    assert normalized["metadata"]["applied"]
+    assert normalized["metadata"]["normalization_stage"] == "reference_to_target_tide"
+    assert normalized["metadata"]["geometry_compatible"]
+    assert np.isclose(normalized["metadata"]["water_level_delta_m"], 0.6)
+    assert np.all(shifted[:, 1] < shoreline[0][:, 1])
+
+
+def test_refine_shorelines_merges_short_cloud_gap_segments():
+    shorelines = [
+        np.array([[10.0, 50.0], [20.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[36.0, 50.0], [46.0, 50.0], [56.0, 50.0]], dtype=np.float32),
+    ]
+    cloud_mask = np.zeros((100, 100), dtype=bool)
+    cloud_mask[48:53, 29:38] = True
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    refined = refine_shorelines(
+        shorelines,
+        profile=profile,
+        cloud_mask=cloud_mask,
+        simplify_tolerance_px=0.0,
+        smoothing_sigma=0.0,
+        min_points=100,
+        max_join_gap_m=80.0,
+        max_join_angle_deg=20.0,
+        min_cloud_bridge_ratio=0.5,
+        bridge_step_px=1.0,
+    )
+
+    assert refined["metadata"]["merged_pairs"] == 1
+    assert len(refined["shorelines"]) == 1
+
+
+def test_refine_shorelines_skips_clear_gap_segments():
+    shorelines = [
+        np.array([[10.0, 50.0], [20.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[36.0, 50.0], [46.0, 50.0], [56.0, 50.0]], dtype=np.float32),
+    ]
+    cloud_mask = np.zeros((100, 100), dtype=bool)
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    refined = refine_shorelines(
+        shorelines,
+        profile=profile,
+        cloud_mask=cloud_mask,
+        simplify_tolerance_px=0.0,
+        smoothing_sigma=0.0,
+        min_points=100,
+        max_join_gap_m=80.0,
+        max_join_angle_deg=20.0,
+        min_cloud_bridge_ratio=0.5,
+        bridge_step_px=1.0,
+    )
+
+    assert refined["metadata"]["merged_pairs"] == 0
+    assert len(refined["shorelines"]) == 2
+
+
+def test_guided_bridge_uses_cloudy_guide_path_to_connect_segments():
+    shorelines = [
+        np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[80.0, 50.0], [100.0, 50.0]], dtype=np.float32),
+    ]
+    guide = [np.array([[30.0, 50.0], [55.0, 62.0], [80.0, 50.0]], dtype=np.float32)]
+    cloud_mask = np.zeros((120, 120), dtype=bool)
+    cloud_mask[45:70, 28:83] = True
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    bridged = _bridge_shorelines_with_guide(
+        shorelines,
+        guide,
+        cloud_mask=cloud_mask,
+        profile=profile,
+        max_endpoint_distance_m=30.0,
+        max_bridge_length_m=800.0,
+        min_cloud_bridge_ratio=0.5,
+    )
+
+    assert bridged["metadata"]["applied"]
+    assert bridged["metadata"]["merged_pairs"] == 1
+    assert len(bridged["shorelines"]) == 1
+
+
+def test_guided_bridge_rejects_clear_land_path_without_observed_support():
+    shorelines = [
+        np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[80.0, 50.0], [100.0, 50.0]], dtype=np.float32),
+    ]
+    guide = [np.array([[30.0, 50.0], [55.0, 62.0], [80.0, 50.0]], dtype=np.float32)]
+    cloud_mask = np.zeros((120, 120), dtype=bool)
+    cloud_mask[55:65, 48:62] = True
+    clear_support_mask = np.zeros_like(cloud_mask)
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    bridged = _bridge_shorelines_with_guide(
+        shorelines,
+        guide,
+        cloud_mask=cloud_mask,
+        clear_support_mask=clear_support_mask,
+        profile=profile,
+        max_endpoint_distance_m=30.0,
+        max_bridge_length_m=800.0,
+        min_cloud_bridge_ratio=0.05,
+        max_unsupported_clear_ratio=0.20,
+    )
+
+    assert not bridged["metadata"]["applied"]
+    assert bridged["metadata"]["dropped_unsupported_clear_bridges"] > 0
+    assert len(bridged["shorelines"]) == 2
+
+
+def test_guided_bridge_accepts_clear_path_with_observed_support():
+    shorelines = [
+        np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[80.0, 50.0], [100.0, 50.0]], dtype=np.float32),
+    ]
+    guide = [np.array([[30.0, 50.0], [55.0, 62.0], [80.0, 50.0]], dtype=np.float32)]
+    cloud_mask = np.zeros((120, 120), dtype=bool)
+    cloud_mask[55:65, 48:62] = True
+    clear_support_mask = np.ones_like(cloud_mask)
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    bridged = _bridge_shorelines_with_guide(
+        shorelines,
+        guide,
+        cloud_mask=cloud_mask,
+        clear_support_mask=clear_support_mask,
+        profile=profile,
+        max_endpoint_distance_m=30.0,
+        max_bridge_length_m=800.0,
+        min_cloud_bridge_ratio=0.05,
+        max_unsupported_clear_ratio=0.20,
+    )
+
+    assert bridged["metadata"]["applied"]
+    assert bridged["metadata"]["merged_pairs"] == 1
+    assert len(bridged["shorelines"]) == 1
+
+
+def test_cloud_loop_regularization_collapses_near_closed_cloud_spur():
+    prefix = np.array([[5.0, 50.0], [20.0, 50.0], [35.0, 50.0]], dtype=np.float32)
+    outward = np.column_stack(
+        [
+            np.linspace(35.0, 80.0, 18),
+            np.linspace(50.0, 18.0, 18),
+        ]
+    ).astype(np.float32)
+    return_path = np.column_stack(
+        [
+            np.linspace(80.0, 37.0, 18),
+            np.linspace(18.0, 52.0, 18),
+        ]
+    ).astype(np.float32)
+    suffix = np.array([[48.0, 56.0], [65.0, 60.0]], dtype=np.float32)
+    shoreline = np.vstack([prefix, outward[1:], return_path[1:], suffix])
+    clear_mask = np.ones((120, 120), dtype=bool)
+    clear_mask[10:70, 30:90] = False
+    result = {"shorelines": [shoreline], "postprocess": {}}
+
+    regularized = _regularize_cloud_near_closed_loops(
+        result,
+        {"clear_mask": clear_mask},
+        min_path_length_px=40.0,
+        min_lateral_excursion_px=12.0,
+    )
+
+    metadata = regularized["postprocess"]["cloud_loop_regularization"]
+    assert metadata["applied"]
+    assert metadata["regularized_loops"] == 1
+    assert len(regularized["shorelines"][0]) < len(shoreline)
+
+
+def test_cloud_loop_regularization_keeps_clear_supported_bay():
+    shoreline = np.array(
+        [
+            [5.0, 50.0],
+            [20.0, 50.0],
+            [35.0, 50.0],
+            [55.0, 25.0],
+            [80.0, 18.0],
+            [102.0, 28.0],
+            [120.0, 50.0],
+            [135.0, 58.0],
+        ],
+        dtype=np.float32,
+    )
+    result = {"shorelines": [shoreline], "postprocess": {}}
+
+    regularized = _regularize_cloud_near_closed_loops(
+        result,
+        {"clear_mask": np.ones((160, 160), dtype=bool)},
+        min_path_length_px=20.0,
+        min_lateral_excursion_px=8.0,
+    )
+
+    metadata = regularized.get("postprocess", {}).get("cloud_loop_regularization")
+    assert metadata is None
+    assert np.array_equal(regularized["shorelines"][0], shoreline)
+
+
+def test_cloud_reference_detour_regularization_replaces_reference_supported_detour():
+    shoreline = np.vstack(
+        [
+            np.array([[10.0, 50.0], [25.0, 50.0], [40.0, 50.0]], dtype=np.float32),
+            np.column_stack([np.linspace(40.0, 80.0, 18), np.linspace(50.0, 18.0, 18)]).astype(np.float32)[1:],
+            np.column_stack([np.linspace(80.0, 120.0, 18), np.linspace(18.0, 50.0, 18)]).astype(np.float32)[1:],
+            np.array([[135.0, 50.0], [150.0, 50.0]], dtype=np.float32),
+        ]
+    )
+    reference = {
+        "method": "water_probability",
+        "shorelines": [np.array([[40.0, 50.0], [80.0, 50.0], [120.0, 50.0]], dtype=np.float32)],
+    }
+    clear_mask = np.ones((120, 180), dtype=bool)
+    clear_mask[10:70, 30:130] = False
+    result = {"shorelines": [shoreline], "postprocess": {}}
+
+    regularized = _regularize_cloud_reference_detours(
+        result,
+        {"clear_mask": clear_mask},
+        reference,
+        cloud_buffer_px=0,
+        min_path_length_ratio=1.1,
+        min_mean_reference_distance_px=6.0,
+    )
+
+    metadata = regularized["postprocess"]["cloud_reference_detour_regularization"]
+    updated = regularized["shorelines"][0]
+    assert metadata["applied"]
+    assert metadata["corrected_detours"] == 1
+    assert np.min(np.abs(updated[:, 1] - 50.0)) < 1.0
+    assert np.min(updated[:, 1]) > 40.0
+
+
+def test_cloud_reference_detour_regularization_keeps_unclouded_detour():
+    shoreline = np.array(
+        [[10.0, 50.0], [40.0, 50.0], [80.0, 18.0], [120.0, 50.0], [150.0, 50.0]],
+        dtype=np.float32,
+    )
+    reference = {
+        "method": "water_probability",
+        "shorelines": [np.array([[40.0, 50.0], [80.0, 50.0], [120.0, 50.0]], dtype=np.float32)],
+    }
+    result = {"shorelines": [shoreline], "postprocess": {}}
+
+    regularized = _regularize_cloud_reference_detours(
+        result,
+        {"clear_mask": np.ones((120, 180), dtype=bool)},
+        reference,
+    )
+
+    assert "cloud_reference_detour_regularization" not in regularized.get("postprocess", {})
+    assert np.array_equal(regularized["shorelines"][0], shoreline)
+
+
+def test_guided_bridge_rejects_long_guide_path():
+    shorelines = [
+        np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+        np.array([[1530.0, 50.0], [1550.0, 50.0]], dtype=np.float32),
+    ]
+    guide = [np.array([[30.0, 50.0], [780.0, 80.0], [1530.0, 50.0]], dtype=np.float32)]
+    cloud_mask = np.zeros((160, 1600), dtype=bool)
+    cloud_mask[40:90, 25:1535] = True
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    bridged = _bridge_shorelines_with_guide(
+        shorelines,
+        guide,
+        cloud_mask=cloud_mask,
+        profile=profile,
+        max_endpoint_distance_m=30.0,
+        min_cloud_bridge_ratio=0.5,
+    )
+
+    assert not bridged["metadata"]["applied"]
+    assert bridged["metadata"]["max_bridge_length_m"] == 3000.0
+    assert len(bridged["shorelines"]) == 2
+
+
+def test_temporal_reference_guide_bridges_reconstructed_cloud_gap():
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [
+                np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
+                np.array([[280.0, 50.0], [300.0, 50.0]], dtype=np.float32),
+            ],
+            "display_field": np.zeros((160, 360), dtype=np.float32),
+            "postprocess": {"shoreline_refinement": {"output_segments": 2}},
+        },
+    }
+    bridge_mask = np.zeros((160, 360), dtype=bool)
+    bridge_mask[40:90, 25:285] = True
+    scene_inputs = {
+        "clear_mask": ~bridge_mask,
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array([[30.0, 50.0], [155.0, 80.0], [280.0, 50.0]], dtype=np.float32)
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        reference_metadata={"scene_id": "reference-scene"},
+        max_endpoint_distance_m=30.0,
+        max_bridge_length_m=3000.0,
+        min_cloud_bridge_ratio=0.5,
+    )
+
+    reconstructed = guided["water_probability_reconstructed"]
+    metadata = reconstructed["postprocess"]["temporal_reference_guide"]
+    assert metadata["applied"]
+    assert metadata["bridge"]["merged_pairs"] == 1
+    assert metadata["reference"]["scene_id"] == "reference-scene"
+    assert len(reconstructed["shorelines"]) == 1
+
+
+def test_temporal_reference_guide_does_not_supplement_clear_missing_segment_by_default():
+    display_field = np.zeros((120, 240), dtype=np.float32)
+    display_field[51:, :] = 1.0
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "display_field": display_field,
+            "postprocess": {},
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones_like(display_field, dtype=bool),
+        "prob": display_field,
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array(
+                [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
+                dtype=np.float32,
+            )
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        supplement_min_points=3,
+        missing_distance_px=25.0,
+    )
+
+    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    assert not metadata["applied"]
+    assert metadata["supplement_segments"] == 0
+    assert metadata["clear_transition_supplement_segments"] == 0
+    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+
+
+def test_temporal_reference_guide_supplements_cloud_missing_segment():
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "display_field": np.zeros((120, 240), dtype=np.float32),
+            "postprocess": {},
+        },
+    }
+    cloud_mask = np.zeros((120, 240), dtype=bool)
+    cloud_mask[45:56, 110:161] = True
+    scene_inputs = {
+        "clear_mask": ~cloud_mask,
+        "prob": np.zeros((120, 240), dtype=np.float32),
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array(
+                [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
+                dtype=np.float32,
+            )
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        supplement_min_points=3,
+        missing_distance_px=25.0,
+    )
+
+    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    assert metadata["applied"]
+    assert metadata["supplement_segments"] == 1
+    assert metadata["cloud_supplement_segments"] == 1
+    assert metadata["clear_transition_supplement_segments"] == 0
+    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 2
+
+
+def test_temporal_reference_guide_clear_supplement_uses_openness_filter():
+    display_field = np.zeros((120, 240), dtype=np.float32)
+    display_field[:, 118:123] = 1.0
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "display_field": display_field,
+            "postprocess": {},
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones_like(display_field, dtype=bool),
+        "prob": display_field,
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array(
+                [[118.0, 30.0], [118.0, 50.0], [118.0, 70.0], [118.0, 90.0]],
+                dtype=np.float32,
+            )
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        allow_clear_supplement=True,
+        supplement_min_points=3,
+        missing_distance_px=25.0,
+        clear_supplement_openness_radius_px=18,
+        clear_supplement_min_mean_water_fraction=0.28,
+    )
+
+    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    assert not metadata["applied"]
+    assert metadata["supplement_segments"] == 0
+    assert metadata["dropped_low_openness_clear_supplement_segments"] == 1
+    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+
+
+def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfill():
+    display_field = np.zeros((120, 240), dtype=np.float32)
+    display_field[51:, :] = 1.0
+    dem = np.zeros((120, 240), dtype=np.float32)
+    for row in range(dem.shape[0]):
+        dem[row, :] = (row - 50) * 0.1
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "display_field": display_field,
+            "postprocess": {},
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones_like(display_field, dtype=bool),
+        "prob": display_field,
+        "dem_data": dem,
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array(
+                [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
+                dtype=np.float32,
+            )
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        reference_metadata={
+            "target_tide_level_m": 0.3,
+            "target_tide_valid": True,
+            "tide_level_m": -0.3,
+            "tide_valid": True,
+            "tide_method": "pyTMD",
+        },
+        allow_clear_supplement=True,
+        supplement_min_points=3,
+        missing_distance_px=25.0,
+        max_reference_tide_delta_m=0.5,
+    )
+
+    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    assert metadata["applied"]
+    assert metadata["allow_clear_supplement"]
+    assert metadata["tidal_dynamics"]["compatible"]
+    assert metadata["reference_tide_normalization"]["applied"]
+    assert np.isclose(metadata["tidal_dynamics"]["tide_delta_abs_m"], 0.6)
+    assert metadata["supplement_segments"] == 1
+
+
+def test_temporal_reference_guide_bridges_after_cloud_supplement():
+    results = {
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32)],
+            "display_field": np.zeros((120, 180), dtype=np.float32),
+            "postprocess": {},
+        },
+    }
+    cloud_mask = np.zeros((120, 180), dtype=bool)
+    cloud_mask[45:56, 34:91] = True
+    scene_inputs = {
+        "clear_mask": ~cloud_mask,
+        "prob": np.zeros((120, 180), dtype=np.float32),
+        "profile": {
+            "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+        },
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.array(
+                [[30.0, 50.0], [40.0, 50.0], [60.0, 50.0], [90.0, 50.0]],
+                dtype=np.float32,
+            )
+        ],
+    }
+
+    guided = _apply_temporal_reference_guide(
+        results,
+        scene_inputs,
+        reference_result,
+        supplement_min_points=3,
+        missing_distance_px=5.0,
+        max_supplement_anchor_distance_m=800.0,
+        cloud_influence_buffer_px=3,
+        post_supplement_max_bridge_length_m=900.0,
+        post_supplement_min_cloud_ratio=0.05,
+    )
+
+    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    assert metadata["post_supplement_bridge"]["applied"]
+    assert metadata["post_supplement_bridge"]["merged_pairs"] == 1
+    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+
+
+def test_preserve_observed_clear_shoreline_adds_missing_baseline_segment():
+    display_field = np.zeros((120, 240), dtype=np.float32)
+    display_field[:, 90:] = 1.0
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [
+                np.array(
+                    [[90.0, 30.0], [90.0, 50.0], [90.0, 70.0], [90.0, 90.0]],
+                    dtype=np.float32,
+                )
+            ],
+            "display_field": display_field,
+            "postprocess": {},
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "postprocess": {},
+            "title": "Reconstructed",
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones((120, 240), dtype=bool),
+    }
+
+    preserved = _preserve_observed_clear_shorelines(
+        results,
+        scene_inputs,
+        min_points=3,
+        missing_distance_px=25.0,
+        openness_radius_px=12,
+        min_mean_water_fraction=0.28,
+    )
+
+    reconstructed = preserved["water_probability_reconstructed"]
+    metadata = reconstructed["postprocess"]["observed_clear_preservation"]
+    assert metadata["applied"]
+    assert metadata["preserved_segments"] == 1
+    assert len(reconstructed["shorelines"]) == 2
+
+
+def test_preserve_observed_clear_shoreline_skips_near_duplicate_segment():
+    baseline_segment = np.array([[10.0, 50.0], [20.0, 50.0], [30.0, 50.0]], dtype=np.float32)
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [baseline_segment],
+            "display_field": np.ones((120, 240), dtype=np.float32),
+            "postprocess": {},
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [baseline_segment.copy()],
+            "postprocess": {},
+            "title": "Reconstructed",
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones((120, 240), dtype=bool),
+    }
+
+    preserved = _preserve_observed_clear_shorelines(
+        results,
+        scene_inputs,
+        min_points=3,
+        missing_distance_px=25.0,
+    )
+
+    reconstructed = preserved["water_probability_reconstructed"]
+    metadata = reconstructed["postprocess"]["observed_clear_preservation"]
+    assert not metadata["applied"]
+    assert metadata["preserved_segments"] == 0
+    assert len(reconstructed["shorelines"]) == 1
+
+
+def test_preserve_observed_clear_shoreline_drops_narrow_inland_water_segment():
+    display_field = np.zeros((120, 240), dtype=np.float32)
+    display_field[:, 118:123] = 1.0
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [
+                np.array(
+                    [[118.0, 30.0], [118.0, 50.0], [118.0, 70.0], [118.0, 90.0]],
+                    dtype=np.float32,
+                )
+            ],
+            "display_field": display_field,
+            "postprocess": {},
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
+            "postprocess": {},
+            "title": "Reconstructed",
+        },
+    }
+    scene_inputs = {
+        "clear_mask": np.ones((120, 240), dtype=bool),
+    }
+
+    preserved = _preserve_observed_clear_shorelines(
+        results,
+        scene_inputs,
+        min_points=3,
+        missing_distance_px=25.0,
+        openness_radius_px=18,
+        min_mean_water_fraction=0.28,
+    )
+
+    reconstructed = preserved["water_probability_reconstructed"]
+    metadata = reconstructed["postprocess"]["observed_clear_preservation"]
+    assert not metadata["applied"]
+    assert metadata["preserved_segments"] == 0
+    assert metadata["dropped_low_openness_segments"] == 1
+    assert len(reconstructed["shorelines"]) == 1
+
+
+def test_regularize_high_elevation_temporal_shoreline_snaps_to_coastal_dem_support():
+    dem = np.zeros((40, 40), dtype=np.float32)
+    dem[20, 20] = 80.0
+    shoreline = [np.array([[18.0, 20.0], [20.0, 20.0], [22.0, 20.0]], dtype=np.float32)]
+    result = {
+        "method": "water_probability_temporal",
+        "shorelines": shoreline,
+        "postprocess": {},
+    }
+
+    regularized = _regularize_high_elevation_temporal_shoreline(
+        result,
+        {"dem_data": dem},
+        max_elevation_m=25.0,
+        max_snap_distance_px=4.0,
+        smoothing_sigma=0.0,
+    )
+
+    metadata = regularized["postprocess"]["coastal_dem_regularization"]
+    updated = regularized["shorelines"][0]
+    rows = np.clip(np.rint(updated[:, 1]).astype(int), 0, dem.shape[0] - 1)
+    cols = np.clip(np.rint(updated[:, 0]).astype(int), 0, dem.shape[1] - 1)
+
+    assert metadata["applied"]
+    assert metadata["high_points_after"] == 0
+    assert np.all(dem[rows, cols] <= 25.0)
+
+
+def test_select_recommended_shoreline_rejects_fallback_reconstruction():
+    baseline_shoreline = [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)]
+
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": baseline_shoreline,
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": baseline_shoreline,
+            "reconstruction": {"high_uncertainty": True},
+            "reconstruction_applied": False,
+            "reconstruction_fallback_reason": "Rejected reconstruction with 253 segments (limit 24).",
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability"
+    assert "fell back to the baseline shoreline" in selection["selection_reason"]
+    assert (
+        selection["candidate_methods"]["water_probability_reconstructed"]["duplicate_of"]
+        == "water_probability"
+    )
+
+
+def test_select_recommended_shoreline_accepts_clean_reconstruction():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "reconstruction": {"high_uncertainty": False},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_reconstructed"
+    assert "passed fallback, uncertainty, and duplication checks" in selection["selection_reason"]
+
+
+def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_temporal": {
+            "method": "water_probability_temporal",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "postprocess": {
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "output_segments": 1,
+                }
+            },
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[0.0, 2.0], [10.0, 12.0]], dtype=np.float32)],
+            "reconstruction": {"high_uncertainty": True},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_temporal"
+    assert "temporal reference guide" in selection["selection_reason"]
+
+
+def test_select_recommended_shoreline_prefers_clean_reconstruction_over_temporal():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_temporal": {
+            "method": "water_probability_temporal",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "postprocess": {
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "output_segments": 1,
+                }
+            },
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[0.0, 2.0], [10.0, 12.0]], dtype=np.float32)],
+            "reconstruction": {"high_uncertainty": False},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_reconstructed"
+    assert "passed fallback, uncertainty, and duplication checks" in selection["selection_reason"]
+
+
+def test_select_recommended_shoreline_accepts_temporal_cloud_bridge():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_temporal": {
+            "method": "water_probability_temporal",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "postprocess": {
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "output_segments": 1,
+                },
+                "final_temporal_gap_bridge": {
+                    "applied": True,
+                    "max_bridge_length_used_m": 4800.0,
+                    "mean_bridge_length_m": 2400.0,
+                },
+            },
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_temporal"
+    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+
+
+def test_select_recommended_shoreline_accepts_cloud_filled_temporal():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_temporal": {
+            "method": "water_probability_temporal",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "postprocess": {
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "cloud_supplement_segments": 2,
+                    "bridge": {"merged_pairs": 1},
+                    "post_supplement_bridge": {"merged_pairs": 0},
+                },
+            },
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_temporal"
+    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+
+
+def test_select_recommended_shoreline_accepts_cleaned_cloud_temporal():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_temporal": {
+            "method": "water_probability_temporal",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "postprocess": {
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "cloud_supplement_segments": 2,
+                    "bridge": {"merged_pairs": 1},
+                    "post_supplement_bridge": {"merged_pairs": 0},
+                },
+                "final_temporal_gap_bridge": {
+                    "applied": True,
+                    "max_bridge_length_used_m": 4800.0,
+                    "mean_bridge_length_m": 2400.0,
+                },
+                "cloud_morphology_cleanup": {
+                    "applied": True,
+                    "output_segments": 1,
+                    "cleaned_runs": 2,
+                },
+            },
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability_temporal"
+    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+
+
+def test_select_recommended_shoreline_rejects_high_uncertainty_reconstruction():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "reconstruction": {"high_uncertainty": True},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability"
+    assert "high uncertainty" in selection["selection_reason"]
+
+
+def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
+    baseline = [
+        np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32),
+        np.array([[20.0, 20.0], [30.0, 30.0]], dtype=np.float32),
+    ]
+    fragmented = [
+        np.array([[float(idx), 0.0], [float(idx) + 0.5, 0.5]], dtype=np.float32)
+        for idx in range(30)
+    ]
+
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": baseline,
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": fragmented,
+            "reconstruction": {"high_uncertainty": True},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+            "postprocess": {
+                "shoreline_refinement": {
+                    "input_segments": 90,
+                    "output_segments": 30,
+                }
+            },
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability"
+    assert "fragmented reconstruction" in selection["selection_reason"]
+    assert (
+        selection["candidate_methods"]["water_probability_reconstructed"]["fragmentation_reason"]
+        is not None
+    )
+
+
+def test_select_recommended_shoreline_uses_temporal_reference_output_for_fragmentation():
+    results = {
+        "water_probability": {
+            "method": "water_probability",
+            "shorelines": [
+                np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32),
+                np.array([[20.0, 20.0], [30.0, 30.0]], dtype=np.float32),
+            ],
+        },
+        "water_probability_reconstructed": {
+            "method": "water_probability_reconstructed",
+            "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
+            "reconstruction": {"high_uncertainty": True},
+            "reconstruction_applied": True,
+            "reconstruction_fallback_reason": None,
+            "postprocess": {
+                "shoreline_refinement": {
+                    "input_segments": 90,
+                    "output_segments": 30,
+                },
+                "temporal_reference_guide": {
+                    "applied": True,
+                    "output_segments": 1,
+                },
+            },
+        },
+    }
+
+    selection = select_recommended_shoreline(results)
+
+    assert selection["selected_method"] == "water_probability"
+    assert (
+        selection["candidate_methods"]["water_probability_reconstructed"]["fragmentation_reason"]
+        is None
+    )
+    assert "high uncertainty" in selection["selection_reason"]
+
+
+def test_save_method_artifacts_summarizes_large_metadata_arrays(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.water_detection.orchestrator.plot_water_detection_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr("src.water_detection.orchestrator.export_simple_viewer", lambda *args, **kwargs: None)
+
+    scene_inputs = {
+        "profile": {"transform": None},
+        "vis_rgb": np.zeros((8, 8, 3), dtype=np.uint8),
+        "clear_mask": np.ones((8, 8), dtype=bool),
+        "land_mask": np.zeros((8, 8), dtype=bool),
+        "dem_path": "dem.tif",
+        "slope_penalty_applied": True,
+        "slope_logit_config": {"weight": 0.5},
+        "topography_warning": None,
+    }
+    gap_mask = np.ones((64, 64), dtype=bool)
+    result = {
+        "method": "water_probability_reconstructed",
+        "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
+        "display_field": np.zeros((8, 8), dtype=np.float32),
+        "display_label": "Reconstructed Water Probability Map",
+        "display_range": (0.0, 1.0),
+        "title": "Test",
+        "reconstruction": {"confidence": 0.63, "high_uncertainty": True},
+        "reconstruction_applied": True,
+        "reconstruction_report": "Test report",
+        "reconstruction_fallback_reason": None,
+        "reconstruction_segment_filtering": {"kept_segments": 3},
+        "reconstruction_gap_info": {
+            "gap_mask": gap_mask,
+            "gap_regions": [],
+            "gap_sizes": np.array([16, 32], dtype=np.int32),
+            "shoreline_endpoints": [],
+        },
+        "postprocess": {},
+    }
+
+    outputs = save_method_artifacts(scene_inputs, result, tmp_path, scene_id="scene-1")
+
+    assert "shoreline" not in outputs
+    metadata = json.loads(outputs["metadata"].read_text(encoding="utf-8"))
+    gap_mask_payload = metadata["reconstruction_gap_info"]["gap_mask"]
+    assert gap_mask_payload["type"] == "ndarray_summary"
+    assert gap_mask_payload["shape"] == [64, 64]
+    assert gap_mask_payload["true_count"] == 4096
+    assert metadata["reconstruction_gap_info"]["gap_sizes"] == [16, 32]
+
+
+def test_run_probability_water_detection_can_keep_masked_vertices():
+    scene_inputs = {
+        "prob": np.array(
+            [
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+            ],
+            dtype=np.float32,
+        ),
+        "prob_observed": np.array(
+            [
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+                [0.1, 0.2, 0.8, 0.9],
+            ],
+            dtype=np.float32,
+        ),
+        "clear_mask": np.array(
+            [
+                [True, False, True, True],
+                [True, False, True, True],
+                [True, False, True, True],
+                [True, False, True, True],
+            ],
+            dtype=bool,
+        ),
+        "nodata_mask": np.zeros((4, 4), dtype=bool),
+        "land_mask": np.zeros((4, 4), dtype=bool),
+    }
+
+    observed = run_probability_water_detection(scene_inputs, exclude_masked_vertices=True)
+    reference_like = run_probability_water_detection(scene_inputs, exclude_masked_vertices=False)
+
+    observed_meta = observed["postprocess"]["cloud_exclusion"]
+    reference_meta = reference_like["postprocess"]["cloud_exclusion"]
+
+    assert observed_meta["vertex_exclusion_enabled"] is True
+    assert observed_meta["excluded_pixels"] == 4
+    assert reference_meta["vertex_exclusion_enabled"] is False
+    assert reference_meta["excluded_pixels"] == 0
+    assert reference_meta["applied"] is False
+
+
+def test_regularize_cloud_reference_detours_allows_moderate_endpoint_offset():
+    clear_mask = np.ones((120, 120), dtype=bool)
+    clear_mask[20:90, 20:90] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    xs = np.linspace(10.0, 92.0, 30, dtype=np.float32)
+
+    result = {
+        "shorelines": [
+            np.column_stack(
+                [
+                    xs,
+                    9.0 + 29.0 * np.sin(np.linspace(0.0, np.pi, xs.size, dtype=np.float32)),
+                ]
+            ).astype(np.float32)
+        ],
+        "postprocess": {},
+    }
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [
+            np.column_stack([xs, np.full(xs.shape, 9.0, dtype=np.float32)]).astype(np.float32)
+        ],
+    }
+
+    corrected = _regularize_cloud_reference_detours(result, scene_inputs, reference_result)
+    metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
+
+    assert metadata["applied"] is True
+    assert metadata["corrected_detours"] == 1
+    assert metadata["max_endpoint_distance_px"] == 40.0
+
+
+def test_regularize_cloud_reference_detours_removes_short_cloud_spike():
+    clear_mask = np.ones((100, 120), dtype=bool)
+    # Simulate a cloud detector miss over the spike while retaining clouds elsewhere.
+    clear_mask[75:95, 10:30] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    left = np.column_stack(
+        [
+            np.linspace(10.0, 45.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    spike = np.array(
+        [
+            [48.0, 30.0],
+            [51.0, 23.0],
+            [54.0, 16.0],
+            [57.0, 23.0],
+            [60.0, 30.0],
+        ]
+    )
+    right = np.column_stack(
+        [
+            np.linspace(63.0, 105.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    shoreline = np.vstack([left, spike, right]).astype(np.float32)
+    reference = np.column_stack(
+        [
+            np.linspace(10.0, 105.0, 80),
+            np.full(80, 30.0),
+        ]
+    ).astype(np.float32)
+
+    corrected = _regularize_cloud_reference_detours(
+        {"shorelines": [shoreline], "postprocess": {}},
+        scene_inputs,
+        {"method": "water_probability", "shorelines": [reference]},
+    )
+
+    metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
+    assert metadata["corrected_detours"] == 1
+    assert float(np.min(corrected["shorelines"][0][:, 1])) > 27.0
+
+
+def test_regularize_cloud_reference_detours_removes_single_apex_cloud_spike():
+    clear_mask = np.ones((100, 120), dtype=bool)
+    clear_mask[72:94, 42:66] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    left = np.column_stack(
+        [
+            np.linspace(10.0, 45.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    apex = np.array([[54.0, 16.0]], dtype=np.float32)
+    right = np.column_stack(
+        [
+            np.linspace(63.0, 105.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    shoreline = np.vstack([left, apex, right]).astype(np.float32)
+    reference = np.column_stack(
+        [
+            np.linspace(10.0, 105.0, 80),
+            np.full(80, 30.0, dtype=np.float32),
+        ]
+    ).astype(np.float32)
+
+    corrected = _regularize_cloud_reference_detours(
+        {"shorelines": [shoreline], "postprocess": {}},
+        scene_inputs,
+        {"method": "water_probability", "shorelines": [reference]},
+    )
+
+    metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
+    assert metadata["corrected_detours"] == 1
+    assert float(np.min(corrected["shorelines"][0][:, 1])) > 27.0
+
+
+def test_regularize_cloud_reference_detours_accepts_short_spike_when_reference_path_is_longer():
+    clear_mask = np.ones((120, 140), dtype=bool)
+    clear_mask[8:62, 18:100] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    shoreline = np.array(
+        [
+            [20.0, 30.0],
+            [35.0, 28.0],
+            [50.0, 27.0],
+            [65.0, 28.0],
+            [80.0, 30.0],
+        ],
+        dtype=np.float32,
+    )
+    reference = np.array(
+        [
+            [20.0, 30.0],
+            [30.0, 22.0],
+            [40.0, 14.0],
+            [50.0, 10.0],
+            [60.0, 14.0],
+            [70.0, 22.0],
+            [80.0, 30.0],
+        ],
+        dtype=np.float32,
+    )
+
+    corrected = _regularize_cloud_reference_detours(
+        {"shorelines": [shoreline], "postprocess": {}},
+        scene_inputs,
+        {"method": "water_probability", "shorelines": [reference]},
+    )
+
+    metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
+    assert metadata["corrected_detours"] == 1
+    assert metadata["corrected_short_spikes"] == 1
+    assert float(np.min(corrected["shorelines"][0][:, 1])) < 18.0
+
+
+def test_post_regularization_clear_anchor_ignores_vertices_too_close_to_cloud_edge():
+    clear_mask = np.ones((100, 140), dtype=bool)
+    clear_mask[40:65, 45:75] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    smooth = np.column_stack(
+        [
+            np.linspace(20.0, 100.0, 17),
+            np.full(17, 30.0),
+        ]
+    ).astype(np.float32)
+    anchor = np.array(
+        [
+            [20.0, 30.0],
+            [35.0, 30.0],
+            [50.0, 30.0],
+            [55.0, 25.0],
+            [60.0, 25.0],
+            [65.0, 25.0],
+            [70.0, 30.0],
+            [85.0, 30.0],
+            [100.0, 30.0],
+        ],
+        dtype=np.float32,
+    )
+    result = {
+        "shorelines": [smooth],
+        "observed_clear_anchor_shorelines": [anchor],
+        "postprocess": {},
+    }
+
+    low_buffer = _apply_clear_observation_anchor_to_result(
+        result,
+        scene_inputs,
+        {
+            "enabled": True,
+            "clear_anchor_enabled": True,
+            "clear_anchor_max_distance_px": 6.0,
+            "clear_anchor_strength": 1.0,
+            "clear_anchor_cloud_buffer_px": 5,
+        },
+        metadata_key="test_anchor_low_buffer",
+    )
+    high_buffer = _apply_clear_observation_anchor_to_result(
+        result,
+        scene_inputs,
+        {
+            "enabled": True,
+            "clear_anchor_enabled": True,
+            "clear_anchor_max_distance_px": 6.0,
+            "clear_anchor_strength": 1.0,
+            "clear_anchor_cloud_buffer_px": 12,
+        },
+        metadata_key="test_anchor_high_buffer",
+    )
+
+    assert float(np.min(low_buffer["shorelines"][0][:, 1])) < 27.0
+    assert float(np.min(high_buffer["shorelines"][0][:, 1])) > 29.0
+
+
+def test_regularize_cloud_reference_detours_completes_short_boundary_tail():
+    clear_mask = np.ones((100, 120), dtype=bool)
+    clear_mask[65:, 85:] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    shoreline = np.column_stack(
+        [
+            np.linspace(90.0, 100.0, 30),
+            np.linspace(55.0, 88.0, 30),
+        ]
+    ).astype(np.float32)
+    reference = np.column_stack(
+        [
+            np.linspace(90.0, 103.0, 50),
+            np.linspace(55.0, 99.0, 50),
+        ]
+    ).astype(np.float32)
+
+    corrected = _regularize_cloud_reference_detours(
+        {"shorelines": [shoreline], "postprocess": {}},
+        scene_inputs,
+        {"method": "water_probability", "shorelines": [reference]},
+    )
+
+    metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
+    assert metadata["completed_reference_tails"] == 1
+    assert float(np.max(corrected["shorelines"][0][:, 1])) == 99.0
+
+
+def test_regularize_cloud_backfilled_shorelines_flattens_short_cloud_spike():
+    clear_mask = np.ones((100, 120), dtype=bool)
+    clear_mask[12:40, 44:64] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    left = np.column_stack(
+        [
+            np.linspace(10.0, 45.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    spike = np.array(
+        [
+            [48.0, 30.0],
+            [51.0, 23.0],
+            [54.0, 16.0],
+            [57.0, 23.0],
+            [60.0, 30.0],
+        ],
+        dtype=np.float32,
+    )
+    right = np.column_stack(
+        [
+            np.linspace(63.0, 105.0, 20),
+            np.full(20, 30.0),
+        ]
+    )
+    shoreline = np.vstack([left, spike, right]).astype(np.float32)
+
+    corrected = _regularize_cloud_backfilled_shorelines(
+        {"shorelines": [shoreline], "postprocess": {}},
+        scene_inputs,
+        cloud_buffer_px=6,
+        min_run_points=5,
+        max_interpolation_run_points=160,
+        simplify_tolerance_px=0.9,
+        smoothing_sigma=1.8,
+    )
+
+    metadata = corrected["postprocess"]["cloud_morphology_cleanup"]
+    assert metadata["applied"] is True
+    assert metadata["cleaned_runs"] == 1
+    assert float(np.min(corrected["shorelines"][0][:, 1])) > 24.0
+
+
+def test_reference_shape_guard_rejects_candidate_that_drifts_from_phase2_shape():
+    clear_mask = np.ones((80, 120), dtype=bool)
+    clear_mask[10:45, 30:80] = False
+    scene_inputs = {"clear_mask": clear_mask}
+    reference = {
+        "shorelines": [
+            np.array([[20.0, 30.0], [50.0, 30.0], [80.0, 30.0]], dtype=np.float32)
+        ]
+    }
+    original = {
+        "shorelines": [
+            np.array([[20.0, 30.0], [50.0, 31.0], [80.0, 30.0]], dtype=np.float32)
+        ],
+        "postprocess": {},
+    }
+    drifted = {
+        "shorelines": [
+            np.array([[20.0, 30.0], [50.0, 20.0], [80.0, 30.0]], dtype=np.float32)
+        ],
+        "postprocess": {"cloud_morphology_cleanup": {"applied": True}},
+    }
+
+    selected = _accept_candidate_by_reference_shape(
+        original,
+        drifted,
+        scene_inputs,
+        reference,
+        cloud_buffer_px=6,
+        max_mae_increase_px=0.35,
+    )
+
+    metadata = selected["postprocess"]["reference_shape_guard"]
+    assert metadata["accepted"] is False
+    assert np.array_equal(selected["shorelines"][0], original["shorelines"][0])
+
+
+def test_extend_shoreline_endpoint_to_bottom_image_boundary():
+    shoreline = np.column_stack(
+        [
+            np.linspace(70.0, 82.0, 40),
+            np.linspace(35.0, 88.0, 40),
+        ]
+    ).astype(np.float32)
+
+    completed = _extend_shoreline_endpoints_to_image_boundary(
+        {"shorelines": [shoreline], "postprocess": {}},
+        (100, 120),
+        max_extension_px=30.0,
+    )
+
+    metadata = completed["postprocess"]["image_boundary_completion"]
+    output = completed["shorelines"][0]
+    assert metadata["applied"] is True
+    assert metadata["completed_endpoints"] == 1
+    assert np.isclose(output[-1, 1], 99.0)
+    assert output[-1, 0] > shoreline[-1, 0]
+
+
+def test_boundary_completion_does_not_extend_distant_endpoint():
+    shoreline = np.column_stack(
+        [
+            np.linspace(40.0, 50.0, 30),
+            np.linspace(30.0, 50.0, 30),
+        ]
+    ).astype(np.float32)
+
+    completed = _extend_shoreline_endpoints_to_image_boundary(
+        {"shorelines": [shoreline], "postprocess": {}},
+        (100, 120),
+        max_extension_px=30.0,
+    )
+
+    metadata = completed["postprocess"]["image_boundary_completion"]
+    assert metadata["applied"] is False
+    assert np.array_equal(completed["shorelines"][0], shoreline)
+
+
+def test_load_temporal_reference_result_disables_vertex_exclusion(monkeypatch):
+    class Args:
+        disable_aoi = False
+        dem_path = None
+        tide_method = "fes2022"
+
+    scene_inputs = {
+        "prob": np.zeros((4, 4), dtype=np.float32),
+        "profile": {"transform": None},
+    }
+    reference_scene_inputs = {
+        "prob": np.zeros((4, 4), dtype=np.float32),
+        "clear_mask": np.ones((4, 4), dtype=bool),
+        "clear_mask_source": "spectral",
+        "profile": {"transform": None},
+    }
+
+    monkeypatch.setattr(run_water_detection, "load_water_detection_scene", lambda *args, **kwargs: reference_scene_inputs)
+    monkeypatch.setattr(run_water_detection, "_scene_grids_match", lambda *args, **kwargs: True)
+    monkeypatch.setattr(run_water_detection, "infer_scene_timestamp", lambda *args, **kwargs: "2026-03-02T03:06:41Z")
+    monkeypatch.setattr(run_water_detection, "infer_scene_location", lambda *args, **kwargs: {"lat": 16.0, "lon": 108.0})
+    monkeypatch.setattr(
+        run_water_detection,
+        "validate_tide_data",
+        lambda *args, **kwargs: {"tide_level": 0.1, "valid": True, "warning": None},
+    )
+    monkeypatch.setattr(run_water_detection, "infer_scene_id", lambda *args, **kwargs: "reference-scene")
+
+    calls = []
+
+    def _fake_run_probability_water_detection(scene_inputs_arg, upsample=1, **kwargs):
+        calls.append(kwargs)
+        return {
+            "method": "water_probability",
+            "shorelines": [np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32)],
+            "display_field": np.zeros((4, 4), dtype=np.float32),
+            "display_label": "Water Probability Map",
+            "display_range": (0.0, 1.0),
+            "title": "Reference",
+            "postprocess": {},
+        }
+
+    monkeypatch.setattr(run_water_detection, "run_probability_water_detection", _fake_run_probability_water_detection)
+    monkeypatch.setattr(
+        run_water_detection,
+        "_apply_temporal_reference_guide",
+        lambda results, *args, **kwargs: results,
+    )
+
+    bundle = _load_temporal_reference_result(Args(), logging.getLogger("test"), scene_inputs, "reference.SAFE")
+
+    assert bundle is not None
+    assert calls == [
+        {"exclude_masked_vertices": True},
+        {"exclude_masked_vertices": False},
+    ]
+    assert bundle["metadata"]["shoreline_vertex_exclusion"] == "hybrid_observed_plus_cloud_gap_completion"
+
+
+def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
+    (tmp_path / "geojson").mkdir()
+    (tmp_path / "png").mkdir()
+    (tmp_path / "json").mkdir()
+    (tmp_path / "jpg").mkdir()
+
+    legacy_geojson = tmp_path / "geojson" / "postprocessed_shoreline.geojson"
+    reference_png = tmp_path / "png" / "reference_water_probability_shoreline_map.png"
+    reference_json = tmp_path / "json" / "reference_water_probability_metadata.json"
+    selection_json = tmp_path / "json" / "postprocessing_selection.json"
+    keep_png = tmp_path / "png" / "postprocessed_shoreline_map.png"
+
+    legacy_geojson.write_text("stale", encoding="utf-8")
+    reference_png.write_text("stale", encoding="utf-8")
+    reference_json.write_text("stale", encoding="utf-8")
+    selection_json.write_text("stale", encoding="utf-8")
+    keep_png.write_text("keep", encoding="utf-8")
+
+    removed = run_water_detection.clean_postprocessing_stale_outputs(tmp_path)
+    removed_names = {path.name for path in removed}
+
+    assert "postprocessed_shoreline.geojson" in removed_names
+    assert "postprocessed_shoreline_map.png" in removed_names
+    assert "reference_water_probability_shoreline_map.png" in removed_names
+    assert "reference_water_probability_metadata.json" in removed_names
+    assert "postprocessing_selection.json" in removed_names
+    assert not (tmp_path / "geojson").exists()
+    assert not keep_png.exists()
+
+
+def test_run_exports_reference_artifacts_from_reference_scene(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_water_detection, "POSTPROCESSING_ROOT", tmp_path)
+    monkeypatch.setattr(run_water_detection, "ensure_output_dirs", lambda output_root=None: None)
+    monkeypatch.setattr(run_water_detection, "clean_postprocessing_stale_outputs", lambda output_root=None: [])
+    monkeypatch.setattr(run_water_detection, "resolve_safe_path", lambda path_value: "target.SAFE")
+    monkeypatch.setattr(run_water_detection, "infer_scene_id", lambda safe_path: "scene-1")
+    monkeypatch.setattr(run_water_detection, "log_scene_summary", lambda logger, scene_inputs: None)
+    monkeypatch.setattr(run_water_detection, "log_method_results_summary", lambda logger, results: None)
+    monkeypatch.setattr(run_water_detection, "_log_saved_outputs", lambda logger, output_items: None)
+    monkeypatch.setattr(run_water_detection, "export_water_probability_map", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_water_detection, "_write_json", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_water_detection, "resolve_reference_safe_path", lambda *args, **kwargs: "reference.SAFE")
+
+    scene_inputs = {
+        "prob": np.zeros((4, 4), dtype=np.float32),
+        "prob_raw": np.zeros((4, 4), dtype=np.float32),
+        "prob_observed": np.zeros((4, 4), dtype=np.float32),
+        "prob_raw_observed": np.zeros((4, 4), dtype=np.float32),
+        "land_mask": np.zeros((4, 4), dtype=bool),
+        "land_mask_raw": np.zeros((4, 4), dtype=bool),
+        "clear_mask": np.ones((4, 4), dtype=bool),
+        "profile": {"transform": None},
+    }
+    raw_scene_inputs = {**scene_inputs, "raw_scene": True}
+    reference_scene_inputs = {**scene_inputs, "reference_scene": True}
+    reference_result = {
+        "method": "water_probability",
+        "shorelines": [],
+        "display_field": np.zeros((4, 4), dtype=np.float32),
+        "display_label": "Water Probability Map",
+        "display_range": (0.0, 1.0),
+        "title": "Reference",
+    }
+    raw_probability_result = {
+        "method": "water_probability",
+        "shorelines": [],
+        "display_field": np.zeros((4, 4), dtype=np.float32),
+        "display_label": "Water Probability Map",
+        "display_range": (0.0, 1.0),
+        "title": "Raw",
+        "postprocess": {},
+    }
+    final_result = {
+        "method": "water_probability",
+        "shorelines": [],
+        "display_field": np.zeros((4, 4), dtype=np.float32),
+        "display_label": "Water Probability Map",
+        "display_range": (0.0, 1.0),
+        "title": "Final",
+    }
+
+    monkeypatch.setattr(run_water_detection, "load_water_detection_scene", lambda *args, **kwargs: scene_inputs)
+    monkeypatch.setattr(run_water_detection, "_raw_probability_scene_inputs", lambda inputs: raw_scene_inputs)
+    monkeypatch.setattr(run_water_detection, "run_probability_water_detection", lambda inputs: raw_probability_result)
+    monkeypatch.setattr(
+        run_water_detection,
+        "_load_temporal_reference_result",
+        lambda *args, **kwargs: {
+            "scene_inputs": reference_scene_inputs,
+            "result": reference_result,
+            "metadata": {"scene_id": "reference-scene"},
+        },
+    )
+    monkeypatch.setattr(
+        run_water_detection,
+        "run_method_suite",
+        lambda *args, **kwargs: {"water_probability": final_result},
+    )
+    monkeypatch.setattr(
+        run_water_detection,
+        "select_recommended_shoreline",
+        lambda results: {
+            "selected_method": "water_probability",
+            "selection_reason": "baseline",
+            "candidate_methods": {"water_probability": {}},
+        },
+    )
+
+    save_calls = []
+
+    def _fake_save_method_artifacts(scene_inputs_arg, result, output_root, scene_id=None, file_stem=None):
+        save_calls.append((scene_inputs_arg, file_stem))
+        stem = file_stem or result["method"]
+        return {
+            "overview": tmp_path / "png" / f"{stem}_overview.png",
+            "map_png": tmp_path / "png" / f"{stem}_shoreline_map.png",
+            "map_jpg": tmp_path / "jpg" / f"{stem}_shoreline_map.jpg",
+            "metadata": tmp_path / "json" / f"{stem}_metadata.json",
+        }
+
+    monkeypatch.setattr(run_water_detection, "save_method_artifacts", _fake_save_method_artifacts)
+
+    args = SimpleNamespace(
+        mode="postprocessing",
+        safe_path=None,
+        reference_safe_path=None,
+        disable_temporal_reference=False,
+        disable_aoi=False,
+        dem_path=None,
+        enable_reconstruction=False,
+        enable_tidal_correction=False,
+        reconstruction_preset="balanced",
+        tide_method="fes2022",
+        slope_penalty_weight=0.5,
+        slope_threshold_deg=18.0,
+        elevation_threshold_m=8.0,
+        max_slope_penalty=4.0,
+        target_datum_m=0.0,
+        min_tidal_slope_percent=0.1,
+        max_tidal_shift_m=250.0,
+        max_tidal_reference_elevation_m=15.0,
+        max_reference_tide_delta_m=1.0,
+    )
+
+    run_water_detection.run(args=args, logger=logging.getLogger("test"))
+
+    assert [file_stem for _, file_stem in save_calls] == [
+        "reference_water_probability",
+        None,
+        "postprocessed",
+    ]
+    assert save_calls[0][0] is reference_scene_inputs
+    assert save_calls[1][0] is raw_scene_inputs
+    assert save_calls[2][0] is scene_inputs
+
+
+def test_format_overview_panel_title_wraps_long_titles():
+    title = (
+        "Reconstructed Water Probability Workflow (conf=0.63) "
+        "HIGH-UNCERTAINTY FALLBACK-TO-BASELINE + Datum-corrected shoreline"
+    )
+
+    formatted = _format_overview_panel_title("(d)", title, max_line_length=34, max_lines=3)
+
+    assert formatted.startswith("(d) ")
+    assert "\n" in formatted
+    assert max(len(line) for line in formatted.splitlines()) <= 38

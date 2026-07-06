@@ -1,0 +1,9 @@
+data/raw
+data/output/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv*/
+docs
+data/*
+.env.copernicus

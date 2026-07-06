@@ -1,0 +1,903 @@
+import argparse
+import shutil
+import json
+import logging
+import os
+from pathlib import Path
+
+import numpy as np
+
+from src.analysis.visualize import export_water_probability_map
+from src.config.config import (
+    DEFAULT_AOI_GEOJSON,
+    DEFAULT_SHORELINE_REFINEMENT_CONFIG,
+    DEFAULT_SLOPE_LOGIT_CONFIG,
+    DEFAULT_TEMPORAL_REFERENCE_CONFIG,
+    DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG,
+)
+from src.io.stac_search import (
+    DEFAULT_STAC_API_URL,
+    format_aoi_geojson_arg,
+    get_band_asset_urls,
+    get_stac_item_datetime,
+    search_sentinel2_items,
+    select_best_item,
+)
+from src.pipeline.demo_outputs import save_rgb_png, write_phase_dashboard
+from src.pipeline.logging_utils import (
+    configure_runtime_logging,
+    log_method_results_summary,
+    log_scene_summary,
+)
+from src.reconstruction.tide import validate_tide_data
+from src.water_detection import (
+    infer_scene_location,
+    run_method_suite,
+    run_probability_water_detection,
+    save_method_artifacts,
+)
+from src.water_detection.orchestrator import (
+    _apply_temporal_reference_guide,
+    _extend_shoreline_endpoints_to_image_boundary,
+)
+from src.water_detection.scene_loader import load_water_detection_scene_remote
+
+
+OUTPUT_ROOT = Path("data/output")
+POSTPROCESSING_ROOT = OUTPUT_ROOT / "postprocessing"
+DEFAULT_LOG_FILE = POSTPROCESSING_ROOT / "logs" / "run_water_detection.log"
+MEMORY_PROFILE_2_5GB_MB = 2560
+
+
+def _coerce_positive_int(value, field_name):
+    resolved = int(value)
+    if resolved <= 0:
+        raise ValueError(f"{field_name} must be a positive integer.")
+    return resolved
+
+
+def configure_memory_profile(memory_limit_mb, logger=None):
+    if memory_limit_mb is None:
+        return None
+
+    budget_mb = _coerce_positive_int(memory_limit_mb, "memory_limit_mb")
+    gdal_cache_mb = max(128, min(1024, budget_mb // 3))
+    worker_threads = max(1, min(4, budget_mb // 640))
+
+    os.environ["GDAL_CACHEMAX"] = str(gdal_cache_mb)
+    for env_name in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[env_name] = str(worker_threads)
+
+    profile = {
+        "memory_limit_mb": budget_mb,
+        "gdal_cache_mb": gdal_cache_mb,
+        "worker_threads": worker_threads,
+    }
+    if logger is not None:
+        logger.info(
+            "Memory profile applied: target=%d MB | GDAL_CACHEMAX=%d MB | worker_threads=%d",
+            budget_mb,
+            gdal_cache_mb,
+            worker_threads,
+        )
+    return profile
+
+
+def ensure_output_dirs(output_root=POSTPROCESSING_ROOT):
+    for directory in (
+        Path(output_root) / "png",
+        Path(output_root) / "jpg",
+        Path(output_root) / "json",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def clean_postprocessing_stale_outputs(output_root=POSTPROCESSING_ROOT):
+    root = Path(output_root)
+    removed = []
+    for subdir in ("geojson", "png", "jpg", "json"):
+        directory = root / subdir
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            if path.is_file():
+                path.unlink()
+                removed.append(path)
+        if subdir == "geojson":
+            try:
+                next(directory.iterdir())
+            except StopIteration:
+                directory.rmdir()
+    logs_dir = root / "logs"
+    if logs_dir.exists():
+        for pattern in ("rerun_*", "_debug_*"):
+            for path in logs_dir.glob(pattern):
+                if path.is_file():
+                    path.unlink()
+                    removed.append(path)
+    return removed
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run the Docker-focused remote STAC shoreline extraction pipeline."
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        required=True,
+        help="Target acquisition date in YYYY-MM-DD format.",
+    )
+    parser.add_argument(
+        "--reference-date",
+        type=str,
+        required=True,
+        help="Reference acquisition date in YYYY-MM-DD format for temporal guidance.",
+    )
+    parser.add_argument(
+        "--aoi-geojson",
+        type=str,
+        default=None,
+        help="AOI GeoJSON Polygon string. Falls back to PIPELINE_AOI_GEOJSON from .env.copernicus.",
+    )
+    parser.add_argument(
+        "--stac-api-url",
+        type=str,
+        default=None,
+        help=f"STAC API URL. Default: {DEFAULT_STAC_API_URL}",
+    )
+    parser.add_argument(
+        "--cloud-cover-max",
+        type=float,
+        default=80.0,
+        help="Maximum cloud cover percentage for STAC scene selection.",
+    )
+    parser.add_argument(
+        "--dem-path",
+        default=None,
+        help="Optional DEM GeoTIFF path. Copernicus DEM is auto-resolved when omitted.",
+    )
+    parser.add_argument(
+        "--enable-tidal-correction",
+        action="store_true",
+        help=(
+            "Normalize the final shoreline to a common datum after temporal guidance. "
+            "Reference shorelines are always normalized to the target tide when valid tide metadata is available."
+        ),
+    )
+    parser.add_argument(
+        "--tide-method",
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["tide_method"],
+        choices=["pyTMD", "harmonic", "static"],
+        help="Tide source used for reference-to-target normalization and optional final datum correction.",
+    )
+    parser.add_argument(
+        "--target-datum-m",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["target_datum_m"],
+        help="Target vertical datum elevation in meters for final shoreline normalization.",
+    )
+    parser.add_argument(
+        "--min-tidal-slope-percent",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["min_slope_percent"],
+        help="Minimum coastal slope percent used to regularize tidal horizontal shift.",
+    )
+    parser.add_argument(
+        "--max-tidal-shift-m",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["max_shift_m"],
+        help="Maximum horizontal shoreline shift in meters during tidal normalization.",
+    )
+    parser.add_argument(
+        "--max-tidal-reference-elevation-m",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["max_reference_elevation_m"],
+        help="Only correct shoreline vertices whose local DEM elevation stays within this coastal band.",
+    )
+    parser.add_argument(
+        "--max-reference-tide-delta-m",
+        type=float,
+        default=DEFAULT_TEMPORAL_REFERENCE_CONFIG["max_reference_tide_delta_m"],
+        help=(
+            "Fallback tide-delta threshold used only when the temporal reference shoreline "
+            "cannot be normalized geometrically to the target tide."
+        ),
+    )
+    parser.add_argument(
+        "--slope-penalty-weight",
+        type=float,
+        default=DEFAULT_SLOPE_LOGIT_CONFIG["weight"],
+        help="Slope penalty weight applied to the water logit over elevated steep terrain.",
+    )
+    parser.add_argument(
+        "--slope-threshold-deg",
+        type=float,
+        default=DEFAULT_SLOPE_LOGIT_CONFIG["slope_threshold_deg"],
+        help="Slope threshold in degrees above which the topographic penalty starts applying.",
+    )
+    parser.add_argument(
+        "--elevation-threshold-m",
+        type=float,
+        default=DEFAULT_SLOPE_LOGIT_CONFIG["elevation_threshold_m"],
+        help="Only apply the slope penalty above this elevation threshold in meters.",
+    )
+    parser.add_argument(
+        "--max-slope-penalty",
+        type=float,
+        default=DEFAULT_SLOPE_LOGIT_CONFIG["max_penalty"],
+        help="Maximum logit penalty contributed by the DEM slope prior.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Runtime log level.",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help=f"Optional log file path. Default: {DEFAULT_LOG_FILE}",
+    )
+    parser.add_argument(
+        "--memory-limit-mb",
+        type=int,
+        default=None,
+        help="Target runtime memory budget in MB.",
+    )
+    parser.add_argument(
+        "--memory-profile",
+        default=None,
+        choices=["2.5gb"],
+        help="Convenience memory profile. `2.5gb` maps to --memory-limit-mb 2560.",
+    )
+    return parser.parse_args()
+
+
+def _canonicalize_shoreline_segment(segment, decimals=3):
+    arr = np.asarray(segment, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] < 2:
+        return None
+
+    rounded = tuple(
+        (round(float(x), decimals), round(float(y), decimals))
+        for x, y in arr
+    )
+    reversed_rounded = tuple(reversed(rounded))
+    return rounded if rounded <= reversed_rounded else reversed_rounded
+
+
+def _affine_values(transform):
+    if transform is None:
+        return None
+    if all(hasattr(transform, attr) for attr in ("a", "b", "c", "d", "e", "f")):
+        return (transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)
+    try:
+        values = tuple(transform)
+    except TypeError:
+        return None
+    return values[:6]
+
+
+def _scene_grids_match(scene_inputs, reference_scene_inputs):
+    profile = scene_inputs.get("profile", {})
+    reference_profile = reference_scene_inputs.get("profile", {})
+    if tuple(scene_inputs["prob"].shape) != tuple(reference_scene_inputs["prob"].shape):
+        return False
+    if str(profile.get("crs")) != str(reference_profile.get("crs")):
+        return False
+
+    transform_values = _affine_values(profile.get("transform"))
+    reference_transform_values = _affine_values(reference_profile.get("transform"))
+    if transform_values is None or reference_transform_values is None:
+        return True
+    return bool(np.allclose(transform_values, reference_transform_values, atol=1e-6, rtol=0.0))
+
+
+def _shoreline_signature(shorelines, decimals=3):
+    signatures = []
+    for segment in shorelines or ():
+        canonical = _canonicalize_shoreline_segment(segment, decimals=decimals)
+        if canonical is not None:
+            signatures.append(canonical)
+    return tuple(sorted(signatures))
+
+
+def select_recommended_shoreline(results):
+    temporal = results.get("water_probability_temporal")
+    baseline = results.get("water_probability")
+    if temporal is None and baseline is None:
+        raise ValueError("No shoreline results are available for selection.")
+
+    candidate_methods = {}
+    for method_name, result in results.items():
+        candidate_methods[method_name] = {
+            "shoreline_count": len(result.get("shorelines", [])),
+            "selected": False,
+            "duplicate_of": None,
+        }
+
+    if temporal is not None and baseline is not None:
+        if _shoreline_signature(temporal.get("shorelines")) == _shoreline_signature(baseline.get("shorelines")):
+            candidate_methods["water_probability_temporal"]["duplicate_of"] = "water_probability"
+
+    if temporal is not None and candidate_methods["water_probability_temporal"]["duplicate_of"] is None:
+        selected_method = "water_probability_temporal"
+        selection_reason = (
+            "Selected water_probability_temporal because the target shoreline was completed "
+            "with the tide-normalized temporal reference guide."
+        )
+    else:
+        selected_method = "water_probability"
+        if temporal is not None:
+            selection_reason = (
+                "Selected water_probability because the temporal-guided shoreline did not add "
+                "a distinct improvement over the observed target shoreline."
+            )
+        else:
+            selection_reason = "Selected water_probability as the canonical shoreline output."
+
+    candidate_methods[selected_method]["selected"] = True
+    return {
+        "selected_method": selected_method,
+        "selection_reason": selection_reason,
+        "candidate_methods": candidate_methods,
+    }
+
+
+def _write_json(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+
+
+def _publish_dashboard_aliases(dashboard_path):
+    dashboard_path = Path(dashboard_path)
+    alias_paths = [
+        OUTPUT_ROOT / "demo" / "index.html",
+        OUTPUT_ROOT / "shoreline_pipeline_demo.html",
+    ]
+    for alias_path in alias_paths:
+        alias_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(dashboard_path, alias_path)
+    return alias_paths
+
+
+def _parse_aoi_geojson(geojson_str: str) -> dict:
+    import ast
+    import base64
+    import re
+
+    candidate_path = Path(geojson_str)
+    if candidate_path.exists():
+        payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+        if payload.get("type") == "Feature":
+            payload = payload.get("geometry")
+        if payload.get("type") != "Polygon":
+            raise ValueError("--aoi-geojson must resolve to a GeoJSON Polygon.")
+        return payload
+
+    cleaned = geojson_str.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1]
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        try:
+            payload = ast.literal_eval(cleaned)
+        except (ValueError, SyntaxError):
+            payload = None
+        if isinstance(payload, dict):
+            if payload.get("type") == "Feature":
+                payload = payload.get("geometry")
+            if not isinstance(payload, dict) or payload.get("type") != "Polygon":
+                raise ValueError("--aoi-geojson must resolve to a GeoJSON Polygon.")
+            return payload
+        normalized = cleaned
+        if "coordinates" in normalized and "type" in normalized:
+            normalized = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_:.-]*)(\s*:)', r'\1"\2"\3', normalized)
+            normalized = re.sub(r'(:\s*)(Polygon|Feature)(\s*[,}])', r'\1"\2"\3', normalized)
+            try:
+                payload = json.loads(normalized)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                if payload.get("type") == "Feature":
+                    payload = payload.get("geometry")
+                if not isinstance(payload, dict) or payload.get("type") != "Polygon":
+                    raise ValueError("--aoi-geojson must resolve to a GeoJSON Polygon.")
+                return payload
+        try:
+            payload = json.loads(base64.b64decode(cleaned).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(
+                "Invalid --aoi-geojson: use a .geojson file path, inline GeoJSON, or base64-encoded JSON."
+            ) from exc
+    if payload.get("type") == "Feature":
+        payload = payload.get("geometry")
+    if not isinstance(payload, dict) or payload.get("type") != "Polygon":
+        raise ValueError("--aoi-geojson must resolve to a GeoJSON Polygon.")
+    return payload
+
+
+def _resolve_aoi_geojson(args) -> dict:
+    if getattr(args, "aoi_geojson", None):
+        return _parse_aoi_geojson(args.aoi_geojson)
+    return DEFAULT_AOI_GEOJSON
+
+
+def _log_separator(logger, char="=", width=78):
+    logger.info(char * width)
+
+
+def _log_section_header(logger, title):
+    _log_separator(logger)
+    logger.info("  %s", title)
+    _log_separator(logger, "-")
+
+
+def _log_phase(logger, number, title):
+    _log_separator(logger)
+    logger.info("  PHASE %d/4 - %s", number, title)
+    _log_separator(logger, "-")
+
+
+def _search_best_remote_item(aoi_geojson, *, date, stac_api_url, cloud_cover_max):
+    items = search_sentinel2_items(
+        aoi_geojson,
+        start_date=date,
+        end_date=date,
+        max_items=10,
+        stac_api_url=stac_api_url,
+        cloud_cover_max=cloud_cover_max,
+    )
+    if not items:
+        raise RuntimeError(f"No STAC items found for {date}.")
+    return select_best_item(items, prefer_low_cloud=True, aoi_geojson=aoi_geojson)
+
+
+def _load_remote_scene(
+    stac_item,
+    *,
+    aoi_geojson,
+    dem_path,
+    topography_config,
+    datum_correction_config,
+    clear_mask_source,
+):
+    asset_urls = get_band_asset_urls(
+        stac_item,
+        required_bands=["B02", "B03", "B04", "B08", "B11", "SCL"],
+    )
+    scene_id = stac_item.get("id", "unknown")
+    scene_inputs = load_water_detection_scene_remote(
+        asset_urls,
+        scene_id=scene_id,
+        geojson_aoi=aoi_geojson,
+        crop_window=None,
+        dem_path=dem_path,
+        topography_config=topography_config,
+        datum_correction_config=datum_correction_config,
+        clear_mask_source=clear_mask_source,
+    )
+    return scene_inputs, asset_urls
+
+
+def _load_temporal_reference_result_remote(
+    args,
+    logger,
+    scene_inputs,
+    *,
+    aoi_geojson,
+    stac_api_url,
+):
+    reference_item = _search_best_remote_item(
+        aoi_geojson,
+        date=args.reference_date,
+        stac_api_url=stac_api_url,
+        cloud_cover_max=args.cloud_cover_max,
+    )
+    reference_scene_inputs, _ = _load_remote_scene(
+        reference_item,
+        aoi_geojson=aoi_geojson,
+        dem_path=None,
+        topography_config={"enabled": False},
+        datum_correction_config={"enabled": False},
+        clear_mask_source="spectral",
+    )
+    if not _scene_grids_match(scene_inputs, reference_scene_inputs):
+        raise RuntimeError(
+            "Temporal reference scene does not match the target AOI grid; choose a closer reference scene."
+        )
+
+    reference_observed_result = run_probability_water_detection(
+        reference_scene_inputs,
+        exclude_masked_vertices=True,
+    )
+    reference_completed_result = run_probability_water_detection(
+        reference_scene_inputs,
+        exclude_masked_vertices=False,
+    )
+    reference_results = {"water_probability": reference_observed_result}
+    reference_results = _apply_temporal_reference_guide(
+        reference_results,
+        reference_scene_inputs,
+        reference_completed_result,
+        target_method="water_probability",
+        metadata_key="reference_completion",
+        max_endpoint_distance_m=650.0,
+        max_bridge_length_m=3000.0,
+        min_cloud_bridge_ratio=0.05,
+        missing_distance_px=45.0,
+        allow_clear_supplement=False,
+        max_reference_tide_delta_m=999.0,
+    )
+    reference_result = reference_results["water_probability"]
+    reference_result = _extend_shoreline_endpoints_to_image_boundary(
+        reference_result,
+        reference_scene_inputs["prob"].shape,
+    )
+
+    reference_dt = get_stac_item_datetime(reference_item)
+    reference_location = infer_scene_location(reference_scene_inputs["profile"])
+    reference_tide = validate_tide_data(
+        reference_dt,
+        reference_location,
+        method=args.tide_method,
+    )
+    reference_metadata = {
+        "safe_path": None,
+        "scene_id": reference_item.get("id", "unknown"),
+        "method": reference_result.get("method"),
+        "shoreline_segments": len(reference_result.get("shorelines", [])),
+        "clear_ratio": float(np.mean(reference_scene_inputs.get("clear_mask", True))),
+        "clear_mask_source": reference_scene_inputs.get("clear_mask_source"),
+        "shoreline_vertex_exclusion": "hybrid_observed_plus_cloud_gap_completion",
+        "tide_level_m": float(reference_tide.get("tide_level", 0.0)),
+        "tide_valid": bool(reference_tide.get("valid", False)),
+        "tide_method": args.tide_method,
+        "tide_warning": reference_tide.get("warning"),
+        "reference_date": args.reference_date,
+        "source_mode": "remote_stac",
+        "acquired_at": reference_dt.isoformat() if reference_dt else None,
+    }
+    logger.info(
+        "Remote temporal reference ready: scene_id=%s | shorelines=%d | clear_ratio=%.3f | tide_valid=%s",
+        reference_metadata["scene_id"],
+        reference_metadata["shoreline_segments"],
+        reference_metadata["clear_ratio"],
+        reference_metadata["tide_valid"],
+    )
+    return {
+        "scene_inputs": reference_scene_inputs,
+        "result": reference_result,
+        "metadata": reference_metadata,
+    }
+
+
+def run_pipeline(args, logger):
+    output_root = POSTPROCESSING_ROOT
+    png_dir = output_root / "png"
+    demo_dir = OUTPUT_ROOT / "demo"
+    phase_images = []
+    output_items = []
+    method_outputs = {}
+
+    ensure_output_dirs(output_root=output_root)
+    removed_stale_outputs = clean_postprocessing_stale_outputs(output_root)
+    if removed_stale_outputs:
+        logger.info("Removed %d stale postprocessing artifact(s)", len(removed_stale_outputs))
+
+    slope_logit_config = {
+        "enabled": True,
+        "weight": float(args.slope_penalty_weight),
+        "slope_threshold_deg": float(args.slope_threshold_deg),
+        "elevation_threshold_m": float(args.elevation_threshold_m),
+        "max_penalty": float(args.max_slope_penalty),
+    }
+    datum_correction_config = {
+        "enabled": bool(args.enable_tidal_correction),
+        "tide_method": args.tide_method,
+        "target_datum_m": float(args.target_datum_m),
+        "reference_tide_normalization_enabled": True,
+        "min_slope_percent": float(args.min_tidal_slope_percent),
+        "max_shift_m": float(args.max_tidal_shift_m),
+        "max_reference_elevation_m": float(args.max_tidal_reference_elevation_m),
+        "shift_smoothing_sigma_vertices": float(
+            DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG.get("shift_smoothing_sigma_vertices", 3.0)
+        ),
+    }
+    shoreline_refinement_config = {
+        **DEFAULT_SHORELINE_REFINEMENT_CONFIG,
+        "enabled": True,
+    }
+
+    aoi_geojson = _resolve_aoi_geojson(args)
+    stac_api_url = args.stac_api_url or DEFAULT_STAC_API_URL
+
+    _log_separator(logger)
+    logger.info("  SHORELINE EXTRACTION PIPELINE - REMOTE STAC MODE")
+    logger.info("  AOI + target date + reference date + tidal-normalized temporal guide")
+    _log_separator(logger)
+
+    _log_phase(logger, 1, "SCENE DISCOVERY AND AOI RGB")
+    logger.info("AOI: %s", format_aoi_geojson_arg(aoi_geojson)[:120])
+    logger.info("Target date: %s", args.date)
+    logger.info("Reference date: %s", args.reference_date)
+    logger.info("STAC API: %s", stac_api_url)
+
+    target_item = _search_best_remote_item(
+        aoi_geojson,
+        date=args.date,
+        stac_api_url=stac_api_url,
+        cloud_cover_max=args.cloud_cover_max,
+    )
+    target_dt = get_stac_item_datetime(target_item)
+    scene_id = target_item.get("id", "unknown")
+    safe_path = Path(
+        f"{(target_dt.strftime('%Y%m%dT%H%M%S') if target_dt else args.date.replace('-', ''))}_{scene_id}.SAFE"
+    )
+    logger.info(
+        "Selected target item: %s | datetime=%s | cloud_cover=%s",
+        scene_id,
+        target_dt.isoformat() if target_dt else "unknown",
+        target_item.get("properties", {}).get("eo:cloud_cover", "N/A"),
+    )
+
+    scene_inputs, asset_urls = _load_remote_scene(
+        target_item,
+        aoi_geojson=aoi_geojson,
+        dem_path=args.dem_path,
+        topography_config=slope_logit_config,
+        datum_correction_config=datum_correction_config,
+        clear_mask_source="scl_or_qa",
+    )
+    logger.info("Loaded target scene from remote COG assets.")
+    for band_name in ("B02", "B03", "B04", "B08", "B11", "SCL"):
+        asset_url = asset_urls.get(band_name, "N/A")
+        logger.info("  %s: %s", band_name, f"{asset_url[:80]}..." if asset_url != "N/A" else asset_url)
+
+    log_scene_summary(logger, scene_inputs)
+    phase1_rgb = save_rgb_png(scene_inputs["raw_rgb"], png_dir / "phase1_aoi_rgb.png")
+    phase_images.append(
+        {
+            "number": 1,
+            "title": "AOI RGB input",
+            "description": "Remote Sentinel-2 target scene cropped to the configured AOI.",
+            "path": phase1_rgb,
+        }
+    )
+
+    _log_section_header(logger, "PIPELINE CONFIGURATION")
+    logger.info(
+        "Slope-aware logit penalty: weight=%.2f | slope_threshold=%.1f deg | elevation_threshold=%.1f m",
+        slope_logit_config["weight"],
+        slope_logit_config["slope_threshold_deg"],
+        slope_logit_config["elevation_threshold_m"],
+    )
+    logger.info(
+        "Reference tide normalization: enabled=True | tide_method=%s | max_shift=%.1f m",
+        datum_correction_config["tide_method"],
+        datum_correction_config["max_shift_m"],
+    )
+    if datum_correction_config["enabled"]:
+        logger.info(
+            "Final datum correction: target_datum=%.2f m | min_slope=%.2f%%",
+            datum_correction_config["target_datum_m"],
+            datum_correction_config["min_slope_percent"],
+        )
+
+    _log_phase(logger, 2, "TEMPORAL REFERENCE PREPARATION")
+
+    _log_section_header(logger, "TEMPORAL REFERENCE GUIDE")
+    temporal_reference_bundle = _load_temporal_reference_result_remote(
+        args,
+        logger,
+        scene_inputs,
+        aoi_geojson=aoi_geojson,
+        stac_api_url=stac_api_url,
+    )
+    temporal_reference_result = temporal_reference_bundle["result"]
+    temporal_reference_metadata = temporal_reference_bundle["metadata"]
+
+    _log_phase(logger, 3, "POSTPROCESSING AND FINAL SHORELINE")
+    results = run_method_suite(
+        scene_inputs,
+        enable_reconstruction=False,
+        safe_path=safe_path,
+        dem_path=args.dem_path,
+        reconstruction_config=None,
+        datum_correction_config=datum_correction_config,
+        shoreline_refinement_config=shoreline_refinement_config,
+        temporal_reference_result=temporal_reference_result,
+        temporal_reference_metadata=temporal_reference_metadata,
+        max_reference_tide_delta_m=args.max_reference_tide_delta_m,
+    )
+    log_method_results_summary(logger, results)
+
+    _log_section_header(logger, "SHORELINE SELECTION")
+    shoreline_selection = select_recommended_shoreline(results)
+    selected_method = shoreline_selection["selected_method"]
+    final_result = results[selected_method]
+    logger.info("Selected method: %s", selected_method)
+    logger.info("Reason: %s", shoreline_selection["selection_reason"])
+
+    _log_section_header(logger, "SAVING OUTPUTS")
+    reference_outputs = save_method_artifacts(
+        temporal_reference_bundle["scene_inputs"],
+        temporal_reference_bundle["result"],
+        output_root=output_root,
+        scene_id=None,
+        file_stem="reference_water_probability",
+    )
+    output_items.append(("reference_water_probability", reference_outputs))
+    method_outputs["reference_water_probability"] = reference_outputs
+    phase_images.append(
+        {
+            "number": 2,
+            "title": "Reference shoreline",
+            "description": "Reference-date shoreline used for tide-normalized temporal guidance.",
+            "path": reference_outputs["map_png"],
+        }
+    )
+
+    target_probability_outputs = save_method_artifacts(
+        scene_inputs,
+        results["water_probability"],
+        output_root=output_root,
+        scene_id=None,
+        file_stem="target_water_probability",
+    )
+    phase_images.append(
+        {
+            "number": 3,
+            "title": "Target shoreline before guide",
+            "description": "Observed target-date shoreline before temporal reference supplementation.",
+            "path": target_probability_outputs["map_png"],
+        }
+    )
+
+    if "water_probability_temporal" in results and selected_method != "water_probability_temporal":
+        temporal_probability_outputs = save_method_artifacts(
+            scene_inputs,
+            results["water_probability_temporal"],
+            output_root=output_root,
+            scene_id=None,
+        )
+        output_items.append(("water_probability_temporal", temporal_probability_outputs))
+        method_outputs["water_probability_temporal"] = temporal_probability_outputs
+
+    export_water_probability_map(final_result["display_field"], png_dir / "postprocessed_probability_map.png")
+    final_outputs = save_method_artifacts(
+        scene_inputs,
+        final_result,
+        output_root=output_root,
+        scene_id=None,
+        file_stem="postprocessed",
+    )
+    _write_json(output_root / "json" / "postprocessing_selection.json", shoreline_selection)
+    output_items.append(("postprocessed", final_outputs))
+    method_outputs["postprocessed"] = final_outputs
+    phase_images.append(
+        {
+            "number": 4,
+            "title": "Final postprocessed shoreline",
+            "description": shoreline_selection["selection_reason"],
+            "path": final_outputs["map_png"],
+        }
+    )
+
+    dashboard_path = write_phase_dashboard(
+        demo_dir / "shoreline_pipeline_demo.html",
+        scene_id=scene_id,
+        source_label="Remote STAC COG / HTTP range GET",
+        phase_images=phase_images,
+        selection_reason=shoreline_selection["selection_reason"],
+    )
+    dashboard_aliases = _publish_dashboard_aliases(dashboard_path)
+
+    _log_separator(logger)
+    logger.info("  PIPELINE COMPLETE")
+    _log_separator(logger, "-")
+    for label, outputs in output_items:
+        logger.info("  [%s] map png: %s", label, outputs["map_png"])
+    logger.info("  Dashboard: %s", dashboard_path)
+    for alias_path in dashboard_aliases:
+        logger.info("  Dashboard alias: %s", alias_path)
+    logger.info("  Selection JSON: %s", output_root / "json" / "postprocessing_selection.json")
+    logger.info("  Selected source: %s | %s", selected_method, shoreline_selection["selection_reason"])
+    _log_separator(logger)
+
+    return {
+        "scene_path": safe_path,
+        "scene_id": scene_id,
+        "results": results,
+        "outputs": method_outputs,
+        "shoreline_selection": shoreline_selection,
+        "postprocessed_shoreline": final_result,
+        "final_outputs": final_outputs,
+        "temporal_reference": temporal_reference_metadata,
+        "phase_dashboard": dashboard_path,
+        "phase_dashboard_aliases": dashboard_aliases,
+    }
+
+
+def run(args=None, logger=None):
+    args = args or parse_args()
+    logger = logger or logging.getLogger(__name__)
+    return run_pipeline(args, logger)
+
+
+def _load_env_copernicus():
+    env_path = Path(__file__).resolve().parents[2] / ".env.copernicus"
+    if not env_path.exists():
+        return {}
+    values = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def _resolve_env(key, env_file_values):
+    value = env_file_values.get(key)
+    if value in (None, ""):
+        value = os.environ.get(key)
+    return value if value else None
+
+
+def _apply_env_overrides(args, env_values):
+    applied = {}
+    if args.stac_api_url is None:
+        url = _resolve_env("COPERNICUS_STAC_API_URL", env_values)
+        if url:
+            args.stac_api_url = url
+            applied["stac_api_url"] = True
+    if args.aoi_geojson is None:
+        geojson = _resolve_env("PIPELINE_AOI_GEOJSON", env_values)
+        if geojson:
+            args.aoi_geojson = geojson
+            applied["aoi_geojson"] = True
+    return applied
+
+
+def main():
+    args = parse_args()
+    env_values = _load_env_copernicus()
+    applied = _apply_env_overrides(args, env_values)
+    if args.memory_profile == "2.5gb" and args.memory_limit_mb is None:
+        args.memory_limit_mb = MEMORY_PROFILE_2_5GB_MB
+
+    log_file = Path(args.log_file) if args.log_file else DEFAULT_LOG_FILE
+    logger = configure_runtime_logging(
+        __name__,
+        level=args.log_level,
+        log_file=log_file,
+    )
+    configure_memory_profile(args.memory_limit_mb, logger=logger)
+    if applied:
+        logger.info(
+            "Env overrides applied from .env.copernicus / os.environ: %s",
+            ", ".join(f"{key}=True" for key in sorted(applied)),
+        )
+    try:
+        run(args=args, logger=logger)
+    except Exception:
+        logger.exception("Water detection pipeline failed.")
+        raise
+
+
+if __name__ == "__main__":
+    main()
