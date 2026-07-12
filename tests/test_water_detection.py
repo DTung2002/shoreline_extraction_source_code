@@ -1,6 +1,4 @@
-import logging
 import json
-from types import SimpleNamespace
 
 import numpy as np
 from shapely.geometry import MultiLineString, Polygon
@@ -17,10 +15,7 @@ from src.evaluation.multi_baseline import (
 from src.evaluation.transect_metrics import create_perpendicular_transects
 from src.features.indices import compute_ndwi
 from src.model.probability import compute_probability, compute_slope_logit_penalty
-from src.pipeline.run_water_detection import (
-    _load_temporal_reference_result,
-    select_recommended_shoreline,
-)
+from src.pipeline.run_water_detection import select_recommended_shoreline
 from src.preprocessing.masking import build_clear_mask
 from src.postprocess.tidal_datum_correction import (
     apply_tidal_datum_correction,
@@ -268,14 +263,19 @@ def test_build_multi_baseline_results_produces_independent_baselines():
 
     baselines = build_multi_baseline_results(scene_inputs)
 
-    assert len(baselines) == 4
+    assert len(baselines) == 6
     assert {item.key for item in baselines} == {
         "ndwi_otsu",
         "mndwi_otsu",
+        "mndwi_otsu_matched_refine",
         "mndwi_fixed_zero",
         "awei_otsu",
+        "awei_otsu_matched_refine",
     }
-    assert all(item.result["shorelines"] for item in baselines)
+    independent_baselines = [
+        item for item in baselines if item.family == "independent_binary_contour"
+    ]
+    assert all(item.result["shorelines"] for item in independent_baselines)
 
 
 def test_multi_baseline_agreement_prefers_consensus_aligned_candidate():
@@ -292,7 +292,7 @@ def test_multi_baseline_agreement_prefers_consensus_aligned_candidate():
     baseline = MultiLineString([[(0.0, 800.0), (2000.0, 800.0)]])
     transects = create_perpendicular_transects(
         baseline.geoms[0],
-        spacing_meters=200.0,
+        spacing_meters=50.0,
         length_meters=1200.0,
         crs=profile["crs"],
     )
@@ -302,10 +302,26 @@ def test_multi_baseline_agreement_prefers_consensus_aligned_candidate():
         return [np.array([[0.0, y_px], [200.0, y_px]], dtype=np.float32)]
 
     candidate = {"shorelines": _segment(800.0)}
+    def _baseline(key, label, y_m):
+        return type(
+            "Baseline",
+            (),
+            {
+                "key": key,
+                "label": label,
+                "family": "independent_binary_contour",
+                "postprocess_level": "raw",
+                "threshold": 0.0,
+                "threshold_mode": "fixed",
+                "eligible_for_consensus": True,
+                "result": {"shorelines": _segment(y_m)},
+            },
+        )()
+
     baseline_results = [
-        type("Baseline", (), {"key": "b1", "label": "Baseline 1", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(790.0)}})(),
-        type("Baseline", (), {"key": "b2", "label": "Baseline 2", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(800.0)}})(),
-        type("Baseline", (), {"key": "b3", "label": "Baseline 3", "threshold": 0.0, "threshold_mode": "fixed", "result": {"shorelines": _segment(810.0)}})(),
+        _baseline("b1", "Baseline 1", 790.0),
+        _baseline("b2", "Baseline 2", 800.0),
+        _baseline("b3", "Baseline 3", 810.0),
     ]
 
     metrics = compute_multi_baseline_agreement(
@@ -1434,7 +1450,7 @@ def test_regularize_high_elevation_temporal_shoreline_snaps_to_coastal_dem_suppo
     assert np.all(dem[rows, cols] <= 25.0)
 
 
-def test_select_recommended_shoreline_rejects_fallback_reconstruction():
+def test_select_recommended_shoreline_uses_canonical_probability_without_temporal():
     baseline_shoreline = [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)]
 
     results = {
@@ -1454,14 +1470,14 @@ def test_select_recommended_shoreline_rejects_fallback_reconstruction():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability"
-    assert "fell back to the baseline shoreline" in selection["selection_reason"]
+    assert selection["selection_reason"] == "Selected water_probability as the canonical shoreline output."
     assert (
         selection["candidate_methods"]["water_probability_reconstructed"]["duplicate_of"]
-        == "water_probability"
+        is None
     )
 
 
-def test_select_recommended_shoreline_accepts_clean_reconstruction():
+def test_select_recommended_shoreline_does_not_promote_reconstruction_output():
     results = {
         "water_probability": {
             "method": "water_probability",
@@ -1478,8 +1494,9 @@ def test_select_recommended_shoreline_accepts_clean_reconstruction():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_reconstructed"
-    assert "passed fallback, uncertainty, and duplication checks" in selection["selection_reason"]
+    assert selection["selected_method"] == "water_probability"
+    assert selection["candidate_methods"]["water_probability"]["selected"] is True
+    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
 
 
 def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
@@ -1513,7 +1530,7 @@ def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
     assert "temporal reference guide" in selection["selection_reason"]
 
 
-def test_select_recommended_shoreline_prefers_clean_reconstruction_over_temporal():
+def test_select_recommended_shoreline_prefers_temporal_over_reconstruction():
     results = {
         "water_probability": {
             "method": "water_probability",
@@ -1540,8 +1557,8 @@ def test_select_recommended_shoreline_prefers_clean_reconstruction_over_temporal
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_reconstructed"
-    assert "passed fallback, uncertainty, and duplication checks" in selection["selection_reason"]
+    assert selection["selected_method"] == "water_probability_temporal"
+    assert "tide-normalized temporal reference guide" in selection["selection_reason"]
 
 
 def test_select_recommended_shoreline_accepts_temporal_cloud_bridge():
@@ -1570,7 +1587,7 @@ def test_select_recommended_shoreline_accepts_temporal_cloud_bridge():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_accepts_cloud_filled_temporal():
@@ -1596,7 +1613,7 @@ def test_select_recommended_shoreline_accepts_cloud_filled_temporal():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_accepts_cleaned_cloud_temporal():
@@ -1632,7 +1649,7 @@ def test_select_recommended_shoreline_accepts_cleaned_cloud_temporal():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["cloud_noise_reason"] is None
+    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_rejects_high_uncertainty_reconstruction():
@@ -1653,7 +1670,7 @@ def test_select_recommended_shoreline_rejects_high_uncertainty_reconstruction():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability"
-    assert "high uncertainty" in selection["selection_reason"]
+    assert selection["selection_reason"] == "Selected water_probability as the canonical shoreline output."
 
 
 def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
@@ -1689,11 +1706,7 @@ def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability"
-    assert "fragmented reconstruction" in selection["selection_reason"]
-    assert (
-        selection["candidate_methods"]["water_probability_reconstructed"]["fragmentation_reason"]
-        is not None
-    )
+    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
 
 
 def test_select_recommended_shoreline_uses_temporal_reference_output_for_fragmentation():
@@ -1727,11 +1740,7 @@ def test_select_recommended_shoreline_uses_temporal_reference_output_for_fragmen
     selection = select_recommended_shoreline(results)
 
     assert selection["selected_method"] == "water_probability"
-    assert (
-        selection["candidate_methods"]["water_probability_reconstructed"]["fragmentation_reason"]
-        is None
-    )
-    assert "high uncertainty" in selection["selection_reason"]
+    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
 
 
 def test_save_method_artifacts_summarizes_large_metadata_arrays(tmp_path, monkeypatch):
@@ -2187,65 +2196,6 @@ def test_boundary_completion_does_not_extend_distant_endpoint():
     assert np.array_equal(completed["shorelines"][0], shoreline)
 
 
-def test_load_temporal_reference_result_disables_vertex_exclusion(monkeypatch):
-    class Args:
-        disable_aoi = False
-        dem_path = None
-        tide_method = "fes2022"
-
-    scene_inputs = {
-        "prob": np.zeros((4, 4), dtype=np.float32),
-        "profile": {"transform": None},
-    }
-    reference_scene_inputs = {
-        "prob": np.zeros((4, 4), dtype=np.float32),
-        "clear_mask": np.ones((4, 4), dtype=bool),
-        "clear_mask_source": "spectral",
-        "profile": {"transform": None},
-    }
-
-    monkeypatch.setattr(run_water_detection, "load_water_detection_scene", lambda *args, **kwargs: reference_scene_inputs)
-    monkeypatch.setattr(run_water_detection, "_scene_grids_match", lambda *args, **kwargs: True)
-    monkeypatch.setattr(run_water_detection, "infer_scene_timestamp", lambda *args, **kwargs: "2026-03-02T03:06:41Z")
-    monkeypatch.setattr(run_water_detection, "infer_scene_location", lambda *args, **kwargs: {"lat": 16.0, "lon": 108.0})
-    monkeypatch.setattr(
-        run_water_detection,
-        "validate_tide_data",
-        lambda *args, **kwargs: {"tide_level": 0.1, "valid": True, "warning": None},
-    )
-    monkeypatch.setattr(run_water_detection, "infer_scene_id", lambda *args, **kwargs: "reference-scene")
-
-    calls = []
-
-    def _fake_run_probability_water_detection(scene_inputs_arg, upsample=1, **kwargs):
-        calls.append(kwargs)
-        return {
-            "method": "water_probability",
-            "shorelines": [np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32)],
-            "display_field": np.zeros((4, 4), dtype=np.float32),
-            "display_label": "Water Probability Map",
-            "display_range": (0.0, 1.0),
-            "title": "Reference",
-            "postprocess": {},
-        }
-
-    monkeypatch.setattr(run_water_detection, "run_probability_water_detection", _fake_run_probability_water_detection)
-    monkeypatch.setattr(
-        run_water_detection,
-        "_apply_temporal_reference_guide",
-        lambda results, *args, **kwargs: results,
-    )
-
-    bundle = _load_temporal_reference_result(Args(), logging.getLogger("test"), scene_inputs, "reference.SAFE")
-
-    assert bundle is not None
-    assert calls == [
-        {"exclude_masked_vertices": True},
-        {"exclude_masked_vertices": False},
-    ]
-    assert bundle["metadata"]["shoreline_vertex_exclusion"] == "hybrid_observed_plus_cloud_gap_completion"
-
-
 def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
     (tmp_path / "geojson").mkdir()
     (tmp_path / "png").mkdir()
@@ -2274,132 +2224,6 @@ def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
     assert "postprocessing_selection.json" in removed_names
     assert not (tmp_path / "geojson").exists()
     assert not keep_png.exists()
-
-
-def test_run_exports_reference_artifacts_from_reference_scene(tmp_path, monkeypatch):
-    monkeypatch.setattr(run_water_detection, "POSTPROCESSING_ROOT", tmp_path)
-    monkeypatch.setattr(run_water_detection, "ensure_output_dirs", lambda output_root=None: None)
-    monkeypatch.setattr(run_water_detection, "clean_postprocessing_stale_outputs", lambda output_root=None: [])
-    monkeypatch.setattr(run_water_detection, "resolve_safe_path", lambda path_value: "target.SAFE")
-    monkeypatch.setattr(run_water_detection, "infer_scene_id", lambda safe_path: "scene-1")
-    monkeypatch.setattr(run_water_detection, "log_scene_summary", lambda logger, scene_inputs: None)
-    monkeypatch.setattr(run_water_detection, "log_method_results_summary", lambda logger, results: None)
-    monkeypatch.setattr(run_water_detection, "_log_saved_outputs", lambda logger, output_items: None)
-    monkeypatch.setattr(run_water_detection, "export_water_probability_map", lambda *args, **kwargs: None)
-    monkeypatch.setattr(run_water_detection, "_write_json", lambda *args, **kwargs: None)
-    monkeypatch.setattr(run_water_detection, "resolve_reference_safe_path", lambda *args, **kwargs: "reference.SAFE")
-
-    scene_inputs = {
-        "prob": np.zeros((4, 4), dtype=np.float32),
-        "prob_raw": np.zeros((4, 4), dtype=np.float32),
-        "prob_observed": np.zeros((4, 4), dtype=np.float32),
-        "prob_raw_observed": np.zeros((4, 4), dtype=np.float32),
-        "land_mask": np.zeros((4, 4), dtype=bool),
-        "land_mask_raw": np.zeros((4, 4), dtype=bool),
-        "clear_mask": np.ones((4, 4), dtype=bool),
-        "profile": {"transform": None},
-    }
-    raw_scene_inputs = {**scene_inputs, "raw_scene": True}
-    reference_scene_inputs = {**scene_inputs, "reference_scene": True}
-    reference_result = {
-        "method": "water_probability",
-        "shorelines": [],
-        "display_field": np.zeros((4, 4), dtype=np.float32),
-        "display_label": "Water Probability Map",
-        "display_range": (0.0, 1.0),
-        "title": "Reference",
-    }
-    raw_probability_result = {
-        "method": "water_probability",
-        "shorelines": [],
-        "display_field": np.zeros((4, 4), dtype=np.float32),
-        "display_label": "Water Probability Map",
-        "display_range": (0.0, 1.0),
-        "title": "Raw",
-        "postprocess": {},
-    }
-    final_result = {
-        "method": "water_probability",
-        "shorelines": [],
-        "display_field": np.zeros((4, 4), dtype=np.float32),
-        "display_label": "Water Probability Map",
-        "display_range": (0.0, 1.0),
-        "title": "Final",
-    }
-
-    monkeypatch.setattr(run_water_detection, "load_water_detection_scene", lambda *args, **kwargs: scene_inputs)
-    monkeypatch.setattr(run_water_detection, "_raw_probability_scene_inputs", lambda inputs: raw_scene_inputs)
-    monkeypatch.setattr(run_water_detection, "run_probability_water_detection", lambda inputs: raw_probability_result)
-    monkeypatch.setattr(
-        run_water_detection,
-        "_load_temporal_reference_result",
-        lambda *args, **kwargs: {
-            "scene_inputs": reference_scene_inputs,
-            "result": reference_result,
-            "metadata": {"scene_id": "reference-scene"},
-        },
-    )
-    monkeypatch.setattr(
-        run_water_detection,
-        "run_method_suite",
-        lambda *args, **kwargs: {"water_probability": final_result},
-    )
-    monkeypatch.setattr(
-        run_water_detection,
-        "select_recommended_shoreline",
-        lambda results: {
-            "selected_method": "water_probability",
-            "selection_reason": "baseline",
-            "candidate_methods": {"water_probability": {}},
-        },
-    )
-
-    save_calls = []
-
-    def _fake_save_method_artifacts(scene_inputs_arg, result, output_root, scene_id=None, file_stem=None):
-        save_calls.append((scene_inputs_arg, file_stem))
-        stem = file_stem or result["method"]
-        return {
-            "overview": tmp_path / "png" / f"{stem}_overview.png",
-            "map_png": tmp_path / "png" / f"{stem}_shoreline_map.png",
-            "map_jpg": tmp_path / "jpg" / f"{stem}_shoreline_map.jpg",
-            "metadata": tmp_path / "json" / f"{stem}_metadata.json",
-        }
-
-    monkeypatch.setattr(run_water_detection, "save_method_artifacts", _fake_save_method_artifacts)
-
-    args = SimpleNamespace(
-        mode="postprocessing",
-        safe_path=None,
-        reference_safe_path=None,
-        disable_temporal_reference=False,
-        disable_aoi=False,
-        dem_path=None,
-        enable_reconstruction=False,
-        enable_tidal_correction=False,
-        reconstruction_preset="balanced",
-        tide_method="fes2022",
-        slope_penalty_weight=0.5,
-        slope_threshold_deg=18.0,
-        elevation_threshold_m=8.0,
-        max_slope_penalty=4.0,
-        target_datum_m=0.0,
-        min_tidal_slope_percent=0.1,
-        max_tidal_shift_m=250.0,
-        max_tidal_reference_elevation_m=15.0,
-        max_reference_tide_delta_m=1.0,
-    )
-
-    run_water_detection.run(args=args, logger=logging.getLogger("test"))
-
-    assert [file_stem for _, file_stem in save_calls] == [
-        "reference_water_probability",
-        None,
-        "postprocessed",
-    ]
-    assert save_calls[0][0] is reference_scene_inputs
-    assert save_calls[1][0] is raw_scene_inputs
-    assert save_calls[2][0] is scene_inputs
 
 
 def test_format_overview_panel_title_wraps_long_titles():

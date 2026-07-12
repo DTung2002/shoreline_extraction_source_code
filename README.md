@@ -49,6 +49,29 @@ This service runs the equivalent of:
 docker run --rm --dns 8.8.8.8 -v ${PWD}/data/output:/app/data/output -v ${PWD}/data/dem:/app/data/dem --env-file .env.copernicus tung02/shoreline-extraction:latest --date "2026-03-22" --reference-date "2026-03-02" --dem-path "/app/data/dem/danang_dem.tif" --enable-tidal-correction --memory-profile "2.5gb"
 ```
 
+The pipeline now uses `--tide-method auto` by default. `auto` prefers a local
+observation CSV from `TIDE_OBSERVATION_CSV`, then Open-Meteo Marine
+`sea_level_height_msl`, then a configured pyTMD model, and only then the
+low-quality harmonic fallback. If the configured `--dem-path` is missing, the
+pipeline falls back to the Copernicus DEM cache so tidal datum correction can
+still use a DEM-supported local slope.
+
+For highest-accuracy local validation, provide a tide-gauge CSV with columns
+like:
+
+```csv
+timestamp,tide_level_m
+2026-03-22T03:00:00Z,1.02
+2026-03-22T04:00:00Z,1.10
+```
+
+Then run with:
+
+```powershell
+$env:TIDE_OBSERVATION_CSV="data/tide/danang_water_level.csv"
+conda run -n shoreline python -m src.pipeline.run_water_detection --date "2026-03-22" --reference-date "2026-03-02" --enable-tidal-correction --tide-method auto --memory-profile "2.5gb"
+```
+
 ### Open the HTML dashboard after success
 
 ```powershell

@@ -20,7 +20,7 @@ DEFAULT_SLOPE_LOGIT_CONFIG = {
 
 DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
     "enabled": False,
-    "tide_method": "pyTMD",
+    "tide_method": "auto",
     "target_datum_m": 0.0,
     "reference_tide_normalization_enabled": True,
     "min_slope_percent": 1.0,

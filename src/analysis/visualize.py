@@ -1,4 +1,5 @@
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
 import numpy as np
 import textwrap
 from pathlib import Path
@@ -91,6 +92,202 @@ def _plot_segments(ax, shoreline):
         for i, seg in enumerate(shoreline):
             x, y = zip(*seg)
             ax.plot(x, y, color="#e41a1c", linewidth=1.2, label="Extracted Shoreline" if i == 0 else "")
+
+
+def _plot_array_segments(
+    ax,
+    shoreline,
+    *,
+    color,
+    label,
+    linewidth=1.1,
+    alpha=0.95,
+    linestyle="-",
+    halo=True,
+):
+    for idx, segment in enumerate(shoreline or []):
+        arr = np.asarray(segment, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] < 2:
+            continue
+        line = ax.plot(
+            arr[:, 0],
+            arr[:, 1],
+            color=color,
+            linewidth=linewidth,
+            alpha=alpha,
+            linestyle=linestyle,
+            label=label if idx == 0 else "",
+        )[0]
+        if halo:
+            line.set_path_effects([
+                path_effects.Stroke(linewidth=linewidth + 1.8, foreground="white", alpha=0.90),
+                path_effects.Normal(),
+            ])
+
+
+def plot_tidal_correction_overlay(
+    rgb,
+    before_shorelines,
+    after_shorelines,
+    save_path,
+    *,
+    title="Tidal datum correction: before vs after",
+    tide_level_m=None,
+    mean_shift_m=None,
+    max_shift_m=None,
+    max_dim=2048,
+):
+    h_img, w_img = rgb.shape[:2]
+    step = _display_step(h_img, w_img, max_dim)
+    display_rgb = _rgb_for_display(rgb[::step, ::step, :])
+
+    def _scale_segments(shorelines):
+        if step == 1:
+            return shorelines
+        return [np.asarray(segment, dtype=np.float32) / float(step) for segment in shorelines or []]
+
+    aspect = h_img / w_img
+    fig_w = 8.0
+    fig_h = max(4.0, fig_w * aspect)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=300)
+    fig.set_facecolor("white")
+    ax.imshow(display_rgb)
+    _plot_array_segments(
+        ax,
+        _scale_segments(before_shorelines),
+        color="#b2182b",
+        label="Before tidal correction",
+        linewidth=1.45,
+        alpha=0.98,
+        linestyle="--",
+    )
+    _plot_array_segments(
+        ax,
+        _scale_segments(after_shorelines),
+        color="#2166ac",
+        label="After tidal correction",
+        linewidth=1.55,
+        alpha=0.98,
+    )
+
+    subtitle_parts = []
+    if tide_level_m is not None:
+        subtitle_parts.append(f"tide={float(tide_level_m):.2f} m")
+    if mean_shift_m is not None:
+        subtitle_parts.append(f"mean shift={float(mean_shift_m):.1f} m")
+    if max_shift_m is not None:
+        subtitle_parts.append(f"max shift={float(max_shift_m):.1f} m")
+    if subtitle_parts:
+        title = f"{title}\n" + " | ".join(subtitle_parts)
+    ax.set_title(title, loc="left", fontsize=9, fontweight="bold", pad=6)
+    ax.legend(loc="lower right", frameon=True, framealpha=0.88)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    plt.subplots_adjust(left=0, right=1, top=0.94, bottom=0)
+
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(save_path, dpi=300, facecolor="white")
+    plt.close()
+
+
+def plot_tidal_correction_metrics(
+    save_path,
+    *,
+    tide_metadata,
+    reference_metadata=None,
+    title="Tidal datum correction summary",
+):
+    tide_metadata = tide_metadata or {}
+    reference_metadata = reference_metadata or {}
+
+    def _pretty_label(value):
+        text = str(value)
+        replacements = {
+            "open_meteo_marine": "Open-Meteo Marine",
+            "global_mean_sea_level": "Global mean sea level",
+            "observed_csv": "Observed tide-gauge CSV",
+        }
+        return replacements.get(text, text.replace("_", " "))
+
+    points_shifted = int(tide_metadata.get("points_shifted", 0) or 0)
+    points_clipped = int(tide_metadata.get("points_clipped_to_max_shift", 0) or 0)
+    tide_level = float(tide_metadata.get("tide_level_m", 0.0) or 0.0)
+    mean_shift = float(tide_metadata.get("mean_abs_shift_m", 0.0) or 0.0)
+    max_shift = float(tide_metadata.get("max_abs_shift_m", 0.0) or 0.0)
+    source = _pretty_label(tide_metadata.get("tide_source") or tide_metadata.get("tide_method") or "unknown")
+    quality = _pretty_label(tide_metadata.get("tide_source_quality") or "unknown")
+    datum = _pretty_label(tide_metadata.get("tide_reference_datum") or tide_metadata.get("target_datum_m") or "unknown")
+    geometry = "compatible" if tide_metadata.get("geometry_compatible", False) else "not compatible"
+
+    ref_shift = float(reference_metadata.get("mean_abs_shift_m", 0.0) or 0.0)
+    ref_delta = abs(float(reference_metadata.get("water_level_delta_m", 0.0) or 0.0))
+
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(7.2, 3.6),
+        dpi=300,
+        gridspec_kw={"width_ratios": [1.25, 1.0]},
+    )
+    fig.set_facecolor("white")
+    fig.suptitle(title, x=0.04, y=0.98, ha="left", fontsize=11, fontweight="bold")
+
+    labels = ["Final mean\nshift", "Final max\nshift", "Reference mean\nnormalization"]
+    values = [mean_shift, max_shift, ref_shift]
+    colors = ["#2166ac", "#053061", "#67a9cf"]
+    bars = axes[0].bar(labels, values, color=colors, width=0.62)
+    axes[0].set_ylabel("Horizontal shift (m)", fontsize=9)
+    axes[0].set_title("Shoreline displacement", loc="left", fontsize=9, fontweight="bold")
+    axes[0].grid(axis="y", color="#d9d9d9", linewidth=0.7)
+    axes[0].set_axisbelow(True)
+    axes[0].spines["top"].set_visible(False)
+    axes[0].spines["right"].set_visible(False)
+    for bar, value in zip(bars, values):
+        axes[0].text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height(),
+            f"{value:.1f}",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+
+    axes[1].axis("off")
+    rows = [
+        ("Tide level", f"{tide_level:.2f} m"),
+        ("Tide source", str(source)),
+        ("Source quality", str(quality)),
+        ("Reference datum", str(datum)),
+        ("Shifted vertices", f"{points_shifted:,}"),
+        ("Clipped vertices", f"{points_clipped:,}"),
+        ("Geometry", geometry),
+        ("Ref tide delta", f"{ref_delta:.2f} m"),
+    ]
+    y = 0.92
+    for label, value in rows:
+        axes[1].text(0.0, y, label, fontsize=8.2, color="#4d4d4d", ha="left", va="top")
+        axes[1].text(0.48, y, value, fontsize=8.4, color="#111111", ha="left", va="top", fontweight="bold")
+        y -= 0.105
+    axes[1].text(
+        0.0,
+        0.02,
+        "Generated from pipeline metadata after DEM-supported tidal datum correction.",
+        fontsize=7.3,
+        color="#666666",
+        ha="left",
+        va="bottom",
+        wrap=True,
+    )
+
+    plt.subplots_adjust(left=0.08, right=0.98, top=0.84, bottom=0.16, wspace=0.28)
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(save_path, dpi=300, facecolor="white")
+    plt.close()
 
 def plot_shoreline(rgb, shoreline, save_path=None):
     # Adjusted figsize to standard double-column width (e.g., 7-8 inches)

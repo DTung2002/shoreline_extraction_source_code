@@ -9,7 +9,11 @@ from skimage import morphology
 from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
-from src.analysis.visualize import plot_water_detection_overview
+from src.analysis.visualize import (
+    plot_tidal_correction_metrics,
+    plot_tidal_correction_overlay,
+    plot_water_detection_overview,
+)
 from src.config.config import (
     DEFAULT_SHORELINE_REFINEMENT_CONFIG,
     DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG,
@@ -110,6 +114,8 @@ def _method_output_paths(output_root, method_name, scene_id=None, file_stem=None
         "overview": scene_root / "png" / f"{stem}_overview.png",
         "map_png": scene_root / "png" / f"{stem}_shoreline_map.png",
         "map_jpg": scene_root / "jpg" / f"{stem}_shoreline_map.jpg",
+        "tidal_correction_overlay": scene_root / "png" / f"{stem}_tidal_correction_before_after.png",
+        "tidal_correction_metrics": scene_root / "png" / f"{stem}_tidal_correction_metrics.png",
         "metadata": scene_root / "json" / f"{stem}_metadata.json",
     }
 
@@ -173,11 +179,22 @@ def _apply_tidal_datum_correction_to_result(
         "tide_method": config.get("tide_method", "pyTMD"),
         "tide_valid": bool(tide_info.get("valid", False)),
         "warning": tide_info.get("warning"),
+        "tide_source": tide_info.get("source"),
+        "tide_source_quality": tide_info.get("source_quality"),
+        "tide_reference_datum": tide_info.get("reference_datum"),
+        "tide_fallback_used": bool(tide_info.get("fallback_used", False)),
+        "tide_source_detail": tide_info.get("source_detail"),
+        "tide_model_grid_latitude": tide_info.get("model_grid_latitude"),
+        "tide_model_grid_longitude": tide_info.get("model_grid_longitude"),
     }
 
     if not tide_info.get("valid", False):
         tide_metadata["reason"] = tide_info.get("warning") or "Tide prediction is not valid."
     else:
+        updated["tidal_datum_uncorrected_shorelines"] = [
+            np.asarray(line, dtype=np.float32).copy()
+            for line in updated.get("shorelines", [])
+        ]
         correction = apply_tidal_datum_correction(
             updated.get("shorelines", []),
             dem_data=scene_inputs.get("dem_data"),
@@ -217,6 +234,12 @@ def _normalize_reference_result_to_target_tide(
         "target_tide_valid": reference_metadata.get("target_tide_valid"),
         "reference_tide_valid": reference_metadata.get("tide_valid"),
         "tide_method": reference_metadata.get("tide_method") or reference_metadata.get("target_tide_method"),
+        "target_tide_source": reference_metadata.get("target_tide_source"),
+        "reference_tide_source": reference_metadata.get("tide_source"),
+        "target_tide_source_quality": reference_metadata.get("target_tide_source_quality"),
+        "reference_tide_source_quality": reference_metadata.get("tide_source_quality"),
+        "target_tide_reference_datum": reference_metadata.get("target_tide_reference_datum"),
+        "reference_tide_reference_datum": reference_metadata.get("tide_reference_datum"),
         "geometry_compatible": True,
     }
     updated_reference = dict(reference_result or {})
@@ -1377,6 +1400,12 @@ def _reference_tidal_dynamics_metadata(
         "target_tide_valid": reference_metadata.get("target_tide_valid"),
         "reference_tide_valid": reference_metadata.get("tide_valid"),
         "tide_method": reference_metadata.get("tide_method") or reference_metadata.get("target_tide_method"),
+        "target_tide_source": reference_metadata.get("target_tide_source"),
+        "reference_tide_source": reference_metadata.get("tide_source"),
+        "target_tide_source_quality": reference_metadata.get("target_tide_source_quality"),
+        "reference_tide_source_quality": reference_metadata.get("tide_source_quality"),
+        "target_tide_reference_datum": reference_metadata.get("target_tide_reference_datum"),
+        "reference_tide_reference_datum": reference_metadata.get("tide_reference_datum"),
         "reference_tide_normalization": normalized_reference_metadata,
         "estimated_horizontal_shift_m": normalized_reference_metadata.get("mean_abs_shift_m"),
         "max_estimated_horizontal_shift_m": normalized_reference_metadata.get("max_theoretical_shift_m"),
@@ -2961,6 +2990,13 @@ def run_method_suite(
                 "target_tide_valid": bool(tide_info.get("valid", False)),
                 "target_tide_method": datum_config.get("tide_method", "pyTMD"),
                 "target_tide_warning": tide_info.get("warning"),
+                "target_tide_source": tide_info.get("source"),
+                "target_tide_source_quality": tide_info.get("source_quality"),
+                "target_tide_reference_datum": tide_info.get("reference_datum"),
+                "target_tide_fallback_used": bool(tide_info.get("fallback_used", False)),
+                "target_tide_source_detail": tide_info.get("source_detail"),
+                "target_tide_model_grid_latitude": tide_info.get("model_grid_latitude"),
+                "target_tide_model_grid_longitude": tide_info.get("model_grid_longitude"),
             }
 
     temporal_probability_result = _build_temporal_probability_candidate(
@@ -3145,6 +3181,44 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
         logger = logging.getLogger(__name__)
         logger.warning(f"Failed to save viewer PNGs: {e}")
 
+    tidal_overlay_path = None
+    tidal_metrics_path = None
+    tidal_metadata = (result.get("postprocess") or {}).get("tidal_datum_correction") or {}
+    reference_tide_metadata = (
+        ((result.get("postprocess") or {}).get("temporal_reference_guide") or {}).get("reference_tide_normalization")
+        or {}
+    )
+    before_tidal = result.get("tidal_datum_uncorrected_shorelines")
+    if tidal_metadata.get("applied", False) and before_tidal:
+        try:
+            plot_tidal_correction_overlay(
+                scene_inputs.get("raw_rgb", scene_inputs["vis_rgb"]),
+                before_tidal,
+                result.get("shorelines", []),
+                outputs["tidal_correction_overlay"],
+                tide_level_m=tidal_metadata.get("tide_level_m"),
+                mean_shift_m=tidal_metadata.get("mean_abs_shift_m"),
+                max_shift_m=tidal_metadata.get("max_abs_shift_m"),
+            )
+            tidal_overlay_path = str(outputs["tidal_correction_overlay"])
+        except Exception as e:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.warning(f"Failed to save tidal correction overlay {outputs['tidal_correction_overlay']}: {e}")
+
+    if tidal_metadata.get("applied", False):
+        try:
+            plot_tidal_correction_metrics(
+                outputs["tidal_correction_metrics"],
+                tide_metadata=tidal_metadata,
+                reference_metadata=reference_tide_metadata,
+            )
+            tidal_metrics_path = str(outputs["tidal_correction_metrics"])
+        except Exception as e:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.warning(f"Failed to save tidal correction metrics {outputs['tidal_correction_metrics']}: {e}")
+
     metadata_payload = {
         "method": result["method"],
         "artifact_stem": file_stem or result["method"],
@@ -3164,6 +3238,8 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
             "slope_logit_config": scene_inputs.get("slope_logit_config"),
             "topography_warning": scene_inputs.get("topography_warning"),
         },
+        "tidal_correction_overlay_png": tidal_overlay_path,
+        "tidal_correction_metrics_png": tidal_metrics_path,
     }
     metadata_payload = _to_compact_jsonable(metadata_payload)
     _write_json(outputs["metadata"], metadata_payload)

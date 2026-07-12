@@ -173,8 +173,12 @@ def parse_args():
     parser.add_argument(
         "--tide-method",
         default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["tide_method"],
-        choices=["pyTMD", "harmonic", "static"],
-        help="Tide source used for reference-to-target normalization and optional final datum correction.",
+        choices=["auto", "open_meteo", "pyTMD", "harmonic", "static", "csv"],
+        help=(
+            "Tide source used for reference-to-target normalization and optional final datum correction. "
+            "`auto` prefers an observation CSV from TIDE_OBSERVATION_CSV, then Open-Meteo Marine sea-level model, "
+            "then pyTMD if configured, and only then a low-quality harmonic fallback."
+        ),
     )
     parser.add_argument(
         "--target-datum-m",
@@ -563,16 +567,24 @@ def _load_temporal_reference_result_remote(
         "tide_valid": bool(reference_tide.get("valid", False)),
         "tide_method": args.tide_method,
         "tide_warning": reference_tide.get("warning"),
+        "tide_source": reference_tide.get("source"),
+        "tide_source_quality": reference_tide.get("source_quality"),
+        "tide_reference_datum": reference_tide.get("reference_datum"),
+        "tide_fallback_used": bool(reference_tide.get("fallback_used", False)),
+        "tide_source_detail": reference_tide.get("source_detail"),
+        "tide_model_grid_latitude": reference_tide.get("model_grid_latitude"),
+        "tide_model_grid_longitude": reference_tide.get("model_grid_longitude"),
         "reference_date": args.reference_date,
         "source_mode": "remote_stac",
         "acquired_at": reference_dt.isoformat() if reference_dt else None,
     }
     logger.info(
-        "Remote temporal reference ready: scene_id=%s | shorelines=%d | clear_ratio=%.3f | tide_valid=%s",
+        "Remote temporal reference ready: scene_id=%s | shorelines=%d | clear_ratio=%.3f | tide_valid=%s | tide_source=%s",
         reference_metadata["scene_id"],
         reference_metadata["shoreline_segments"],
         reference_metadata["clear_ratio"],
         reference_metadata["tide_valid"],
+        reference_metadata["tide_source"],
     )
     return {
         "scene_inputs": reference_scene_inputs,
@@ -729,24 +741,6 @@ def run_pipeline(args, logger):
     logger.info("Reason: %s", shoreline_selection["selection_reason"])
 
     _log_section_header(logger, "SAVING OUTPUTS")
-    reference_outputs = save_method_artifacts(
-        temporal_reference_bundle["scene_inputs"],
-        temporal_reference_bundle["result"],
-        output_root=output_root,
-        scene_id=None,
-        file_stem="reference_water_probability",
-    )
-    output_items.append(("reference_water_probability", reference_outputs))
-    method_outputs["reference_water_probability"] = reference_outputs
-    phase_images.append(
-        {
-            "number": 2,
-            "title": "Reference shoreline",
-            "description": "Reference-date shoreline used for tide-normalized temporal guidance.",
-            "path": reference_outputs["map_png"],
-        }
-    )
-
     target_probability_outputs = save_method_artifacts(
         scene_inputs,
         results["water_probability"],
@@ -756,7 +750,7 @@ def run_pipeline(args, logger):
     )
     phase_images.append(
         {
-            "number": 3,
+            "number": 2,
             "title": "Target shoreline before guide",
             "description": "Observed target-date shoreline before temporal reference supplementation.",
             "path": target_probability_outputs["map_png"],
@@ -786,12 +780,22 @@ def run_pipeline(args, logger):
     method_outputs["postprocessed"] = final_outputs
     phase_images.append(
         {
-            "number": 4,
+            "number": 3,
             "title": "Final postprocessed shoreline",
             "description": shoreline_selection["selection_reason"],
             "path": final_outputs["map_png"],
         }
     )
+    tidal_overlay_path = final_outputs.get("tidal_correction_overlay")
+    if tidal_overlay_path and Path(tidal_overlay_path).exists():
+        phase_images.append(
+            {
+                "number": 4,
+                "title": "Tidal correction before/after",
+                "description": "Overlay of the shoreline geometry before and after final tidal datum correction.",
+                "path": tidal_overlay_path,
+            }
+        )
 
     dashboard_path = write_phase_dashboard(
         demo_dir / "shoreline_pipeline_demo.html",

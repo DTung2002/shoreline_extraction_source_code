@@ -7,9 +7,31 @@ This module handles:
 - Temporal interpolation of tide data
 """
 
-import numpy as np
-from datetime import datetime, timezone
+import csv
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import warnings
+
+import numpy as np
+import requests
+
+
+OPEN_METEO_MARINE_API_URL = "https://marine-api.open-meteo.com/v1/marine"
+DEFAULT_TIDE_OBSERVATION_CSV_ENV = "TIDE_OBSERVATION_CSV"
+DEFAULT_TIDE_TIMEOUT_SECONDS = 30
+
+
+def _parse_timestamp(timestamp):
+    if isinstance(timestamp, str):
+        try:
+            timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Could not parse tide timestamp '{timestamp}'.") from exc
+
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
 
 
 def _format_location(location):
@@ -17,7 +39,7 @@ def _format_location(location):
     return f"lat={lat:.5f}, lon={lon:.5f}"
 
 
-def get_tide_level(timestamp, location, method='pyTMD', dem_elevation=0):
+def get_tide_level(timestamp, location, method='auto', dem_elevation=0):
     """
     Get tide level at a specific time and location.
     
@@ -29,7 +51,8 @@ def get_tide_level(timestamp, location, method='pyTMD', dem_elevation=0):
     location : tuple
         (latitude, longitude) coordinates of the scene center.
     method : str, optional
-        Tide prediction method: 'pyTMD', 'static', or 'manual'.
+        Tide prediction method: 'auto', 'open_meteo', 'pyTMD', 'harmonic',
+        'static', 'csv', or 'manual'.
     dem_elevation : float, optional
         Reference elevation from DEM (used for vertical datum conversion).
     
@@ -39,48 +62,263 @@ def get_tide_level(timestamp, location, method='pyTMD', dem_elevation=0):
         Tide level in meters above the DEM vertical datum.
         Returns 0.0 if tide data cannot be retrieved.
     """
-    # Ensure timestamp is a datetime object
-    if isinstance(timestamp, str):
-        try:
-            timestamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-        except ValueError:
-            warnings.warn(
-                f"Could not parse tide timestamp '{timestamp}'. Using 0.0 m tide level."
-            )
-            return 0.0
-    
-    # Ensure timestamp is timezone-aware (assume UTC if not)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
-    
+    return float(get_tide_prediction(timestamp, location, method=method, dem_elevation=dem_elevation)["tide_level"])
+
+
+def get_tide_prediction(timestamp, location, method='auto', dem_elevation=0, observation_csv=None):
+    """
+    Get tide level and provenance metadata for one timestamp/location.
+    """
+    timestamp = _parse_timestamp(timestamp)
     lat, lon = location
-    
-    if method == 'pyTMD':
+    requested_method = method or "auto"
+    method = requested_method.lower()
+    observation_csv = observation_csv or os.environ.get(DEFAULT_TIDE_OBSERVATION_CSV_ENV)
+
+    if method == "auto":
+        errors = []
+        if observation_csv:
+            try:
+                prediction = _get_tide_from_observation_csv(timestamp, observation_csv)
+                prediction["requested_method"] = requested_method
+                return prediction
+            except Exception as exc:
+                errors.append(f"csv: {exc}")
         try:
-            return _get_tide_pyTMD(timestamp, (lat, lon), dem_elevation)
+            prediction = _get_tide_open_meteo(timestamp, (lat, lon))
+            prediction["requested_method"] = requested_method
+            prediction["auto_fallback_errors"] = errors
+            return prediction
+        except Exception as exc:
+            errors.append(f"open_meteo: {exc}")
+        try:
+            tide_level = _get_tide_pyTMD(timestamp, (lat, lon), dem_elevation)
+            return {
+                "tide_level": float(tide_level),
+                "source": "pyTMD",
+                "source_quality": "high",
+                "reference_datum": "model_datum",
+                "fallback_used": False,
+                "warning": None,
+                "requested_method": requested_method,
+                "auto_fallback_errors": errors,
+            }
+        except Exception as e:
+            errors.append(f"pyTMD: {e}")
+        tide_level = _simple_harmonic_tide(timestamp, (lat, lon))
+        return {
+            "tide_level": float(tide_level),
+            "source": "harmonic_fallback",
+            "source_quality": "low",
+            "reference_datum": "approximate_msl",
+            "fallback_used": True,
+            "warning": "No high/medium quality tide source was available; using simplified harmonic fallback.",
+            "requested_method": requested_method,
+            "auto_fallback_errors": errors,
+        }
+
+    if method in ("csv", "observed_csv", "observation_csv"):
+        if not observation_csv:
+            raise ValueError(
+                f"No observation CSV configured. Set {DEFAULT_TIDE_OBSERVATION_CSV_ENV} or pass observation_csv."
+            )
+        prediction = _get_tide_from_observation_csv(timestamp, observation_csv)
+        prediction["requested_method"] = requested_method
+        return prediction
+
+    if method in ("open_meteo", "openmeteo", "marine_api"):
+        prediction = _get_tide_open_meteo(timestamp, (lat, lon))
+        prediction["requested_method"] = requested_method
+        return prediction
+
+    if method in ("pytmd", "pytmd_model"):
+        try:
+            tide_level = _get_tide_pyTMD(timestamp, (lat, lon), dem_elevation)
+            return {
+                "tide_level": float(tide_level),
+                "source": "pyTMD",
+                "source_quality": "high",
+                "reference_datum": "model_datum",
+                "fallback_used": False,
+                "warning": None,
+                "requested_method": requested_method,
+            }
         except Exception as e:
             warnings.warn(
                 "pyTMD tide prediction failed for "
                 f"{timestamp.isoformat()} at {_format_location((lat, lon))}: {e}. "
                 "Falling back to the simplified harmonic tide model."
             )
-            return _get_tide_fallback(timestamp, (lat, lon))
-    
-    elif method == 'static':
+            return {
+                "tide_level": float(_get_tide_fallback(timestamp, (lat, lon))),
+                "source": "harmonic_fallback",
+                "source_quality": "low",
+                "reference_datum": "approximate_msl",
+                "fallback_used": True,
+                "warning": f"pyTMD failed; using simplified harmonic fallback: {e}",
+                "requested_method": requested_method,
+            }
+
+    if method == 'static':
         # Use a static tide level (e.g., mean sea level = 0)
-        return 0.0
+        return {
+            "tide_level": 0.0,
+            "source": "static",
+            "source_quality": "low",
+            "reference_datum": "assumed_msl",
+            "fallback_used": False,
+            "warning": "Static 0.0 m tide level is an approximation.",
+            "requested_method": requested_method,
+        }
 
-    elif method == 'harmonic':
-        return _simple_harmonic_tide(timestamp, (lat, lon))
+    if method == 'harmonic':
+        return {
+            "tide_level": float(_simple_harmonic_tide(timestamp, (lat, lon))),
+            "source": "harmonic",
+            "source_quality": "low",
+            "reference_datum": "approximate_msl",
+            "fallback_used": False,
+            "warning": "Simplified harmonic tide is approximate and should not be used for final accuracy claims.",
+            "requested_method": requested_method,
+        }
 
-    elif method == 'manual':
+    if method == 'manual':
         # Manual tide level - would need to be provided
         warnings.warn("Manual tide method selected but no level provided. Using 0.0.")
-        return 0.0
-    
-    else:
-        warnings.warn(f"Unknown tide method: {method}. Using 0.0.")
-        return 0.0
+        return {
+            "tide_level": 0.0,
+            "source": "manual_missing",
+            "source_quality": "low",
+            "reference_datum": "unknown",
+            "fallback_used": True,
+            "warning": "Manual tide method selected but no level was provided.",
+            "requested_method": requested_method,
+        }
+
+    warnings.warn(f"Unknown tide method: {requested_method}. Using 0.0.")
+    return {
+        "tide_level": 0.0,
+        "source": "unknown_method",
+        "source_quality": "low",
+        "reference_datum": "unknown",
+        "fallback_used": True,
+        "warning": f"Unknown tide method: {requested_method}.",
+        "requested_method": requested_method,
+    }
+
+
+def _parse_csv_time(value):
+    return _parse_timestamp(str(value).strip())
+
+
+def _get_tide_from_observation_csv(timestamp, csv_path):
+    csv_path = Path(csv_path)
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Tide observation CSV not found: {csv_path}")
+
+    records = []
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError("Observation CSV has no header row.")
+        field_lookup = {field.lower().strip(): field for field in reader.fieldnames}
+        time_field = next(
+            (field_lookup[name] for name in ("timestamp", "time", "datetime", "date_time") if name in field_lookup),
+            None,
+        )
+        level_field = next(
+            (
+                field_lookup[name]
+                for name in ("tide_level_m", "tide_m", "sea_level_m", "water_level_m", "value")
+                if name in field_lookup
+            ),
+            None,
+        )
+        if time_field is None or level_field is None:
+            raise ValueError(
+                "Observation CSV must include a timestamp/time column and a tide_level_m/tide_m/sea_level_m column."
+            )
+        for row in reader:
+            if not row.get(time_field) or not row.get(level_field):
+                continue
+            records.append((_parse_csv_time(row[time_field]), float(row[level_field])))
+
+    if len(records) < 2:
+        raise ValueError("Observation CSV must contain at least two valid tide records for interpolation.")
+
+    records.sort(key=lambda item: item[0])
+    if timestamp < records[0][0] or timestamp > records[-1][0]:
+        raise ValueError(
+            f"Requested timestamp {timestamp.isoformat()} is outside observation range "
+            f"{records[0][0].isoformat()} to {records[-1][0].isoformat()}."
+        )
+
+    sample_times = np.array([item[0].timestamp() for item in records], dtype=np.float64)
+    sample_levels = np.array([item[1] for item in records], dtype=np.float64)
+    tide_level = float(np.interp(timestamp.timestamp(), sample_times, sample_levels))
+    return {
+        "tide_level": tide_level,
+        "source": "observed_csv",
+        "source_quality": "high",
+        "reference_datum": "csv_datum",
+        "fallback_used": False,
+        "warning": None,
+        "source_detail": str(csv_path),
+    }
+
+
+def _get_tide_open_meteo(timestamp, location):
+    lat, lon = location
+    request_start = (timestamp - timedelta(days=1)).date().isoformat()
+    request_end = (timestamp + timedelta(days=1)).date().isoformat()
+    params = {
+        "latitude": float(lat),
+        "longitude": float(lon),
+        "hourly": "sea_level_height_msl",
+        "start_date": request_start,
+        "end_date": request_end,
+        "timezone": "GMT",
+        "cell_selection": "sea",
+    }
+    response = requests.get(
+        OPEN_METEO_MARINE_API_URL,
+        params=params,
+        timeout=DEFAULT_TIDE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    hourly = payload.get("hourly") or {}
+    times = hourly.get("time") or []
+    values = hourly.get("sea_level_height_msl") or []
+    samples = []
+    for time_value, level in zip(times, values):
+        if level is None:
+            continue
+        samples.append((_parse_timestamp(f"{time_value}+00:00"), float(level)))
+    if len(samples) < 2:
+        raise ValueError("Open-Meteo response did not include enough sea-level samples.")
+    samples.sort(key=lambda item: item[0])
+    if timestamp < samples[0][0] or timestamp > samples[-1][0]:
+        raise ValueError("Requested timestamp is outside the Open-Meteo response range.")
+
+    sample_times = np.array([item[0].timestamp() for item in samples], dtype=np.float64)
+    sample_levels = np.array([item[1] for item in samples], dtype=np.float64)
+    tide_level = float(np.interp(timestamp.timestamp(), sample_times, sample_levels))
+    return {
+        "tide_level": tide_level,
+        "source": "open_meteo_marine",
+        "source_quality": "medium",
+        "reference_datum": "global_mean_sea_level",
+        "fallback_used": False,
+        "warning": (
+            "Open-Meteo sea_level_height_msl includes tides and sea-level effects, "
+            "but coastal accuracy is model-limited."
+        ),
+        "source_detail": "Open-Meteo Marine API sea_level_height_msl",
+        "model_grid_latitude": payload.get("latitude"),
+        "model_grid_longitude": payload.get("longitude"),
+        "model_timezone": payload.get("timezone"),
+    }
 
 
 def _get_tide_pyTMD(timestamp, location, dem_elevation=0):
@@ -108,11 +346,11 @@ def _get_tide_pyTMD(timestamp, location, dem_elevation=0):
         import pyTMD.time
         import pyTMD.io.model
         from pyTMD.astro import ocean_loading
-    except ImportError:
+    except ImportError as exc:
         raise ImportError(
-            "pyTMD is required for tide prediction. "
-            "Install with: pip install pyTMD"
-        )
+            "pyTMD is installed without the legacy prediction API expected by this pipeline, "
+            "or a compatible pyTMD model setup is not available."
+        ) from exc
     
     lat, lon = location
     
@@ -216,7 +454,7 @@ def _get_tide_fallback(timestamp, location):
     return _simple_harmonic_tide(timestamp, location)
 
 
-def get_tide_range(location, method='pyTMD'):
+def get_tide_range(location, method='auto'):
     """
     Estimate tide range (high - low) for a location.
     
@@ -335,7 +573,7 @@ def get_water_level_for_shoreline(dem_data, tide_level, slope_threshold=0.1):
     return effective_level
 
 
-def validate_tide_data(timestamp, location, method='pyTMD', expected_range=(-2, 5)):
+def validate_tide_data(timestamp, location, method='auto', expected_range=(-2, 5)):
     """
     Validate tide data for reasonableness.
     
@@ -357,12 +595,17 @@ def validate_tide_data(timestamp, location, method='pyTMD', expected_range=(-2, 
         - 'warning': Warning message if validation fails
     """
     try:
-        tide_level = get_tide_level(timestamp, location, method=method)
+        prediction = get_tide_prediction(timestamp, location, method=method)
+        tide_level = float(prediction["tide_level"])
     except Exception as e:
         return {
             'valid': False,
             'tide_level': 0.0,
-            'warning': f"Failed to compute tide level: {e}"
+            'warning': f"Failed to compute tide level: {e}",
+            'source': None,
+            'source_quality': 'unavailable',
+            'reference_datum': None,
+            'fallback_used': True,
         }
     
     min_expected, max_expected = expected_range
@@ -371,17 +614,39 @@ def validate_tide_data(timestamp, location, method='pyTMD', expected_range=(-2, 
         return {
             'valid': False,
             'tide_level': tide_level,
-            'warning': f"Tide level {tide_level:.2f}m outside expected range [{min_expected}, {max_expected}]"
+            'warning': f"Tide level {tide_level:.2f}m outside expected range [{min_expected}, {max_expected}]",
+            'source': prediction.get('source'),
+            'source_quality': prediction.get('source_quality'),
+            'reference_datum': prediction.get('reference_datum'),
+            'fallback_used': prediction.get('fallback_used', False),
+            'source_detail': prediction.get('source_detail'),
         }
+
+    quality = prediction.get('source_quality', 'unknown')
+    fallback_used = bool(prediction.get('fallback_used', False))
+    warning = prediction.get('warning')
+    valid = quality in ('high', 'medium') and not fallback_used
+    if method == 'static':
+        valid = True
+    if not valid and warning is None:
+        warning = f"Tide source quality is {quality}; not reliable enough for final datum correction."
     
     return {
-        'valid': True,
+        'valid': bool(valid),
         'tide_level': tide_level,
-        'warning': None
+        'warning': warning,
+        'source': prediction.get('source'),
+        'source_quality': quality,
+        'reference_datum': prediction.get('reference_datum'),
+        'fallback_used': fallback_used,
+        'source_detail': prediction.get('source_detail'),
+        'requested_method': prediction.get('requested_method', method),
+        'model_grid_latitude': prediction.get('model_grid_latitude'),
+        'model_grid_longitude': prediction.get('model_grid_longitude'),
     }
 
 
-def get_tide_uncertainty(location, method='pyTMD'):
+def get_tide_uncertainty(location, method='auto'):
     """
     Estimate uncertainty in tide prediction for a location.
     

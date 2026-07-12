@@ -104,6 +104,11 @@ def _resolve_scene_dem_layers(
         }
 
     resolved_dem_path = dem_path
+    if resolved_dem_path is not None and not Path(resolved_dem_path).exists():
+        warnings.warn(
+            f"Configured DEM path does not exist ({resolved_dem_path}); falling back to Copernicus DEM cache."
+        )
+        resolved_dem_path = None
     if resolved_dem_path is None:
         resolved_dem_path = fetch_copernicus_dem_for_profile(
             profile,
