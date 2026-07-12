@@ -20,6 +20,15 @@ import requests
 OPEN_METEO_MARINE_API_URL = "https://marine-api.open-meteo.com/v1/marine"
 DEFAULT_TIDE_OBSERVATION_CSV_ENV = "TIDE_OBSERVATION_CSV"
 DEFAULT_TIDE_TIMEOUT_SECONDS = 30
+OPEN_METEO_MARINE_HOURLY_VARIABLES = (
+    "sea_level_height_msl",
+    "wave_height",
+    "wave_period",
+    "wave_direction",
+    "wind_wave_height",
+    "swell_wave_height",
+    "ocean_current_velocity",
+)
 
 
 def _parse_timestamp(timestamp):
@@ -274,7 +283,7 @@ def _get_tide_open_meteo(timestamp, location):
     params = {
         "latitude": float(lat),
         "longitude": float(lon),
-        "hourly": "sea_level_height_msl",
+        "hourly": ",".join(OPEN_METEO_MARINE_HOURLY_VARIABLES),
         "start_date": request_start,
         "end_date": request_end,
         "timezone": "GMT",
@@ -304,6 +313,45 @@ def _get_tide_open_meteo(timestamp, location):
     sample_times = np.array([item[0].timestamp() for item in samples], dtype=np.float64)
     sample_levels = np.array([item[1] for item in samples], dtype=np.float64)
     tide_level = float(np.interp(timestamp.timestamp(), sample_times, sample_levels))
+
+    def _interpolate_hourly(variable):
+        variable_values = hourly.get(variable) or []
+        variable_samples = []
+        for time_value, value in zip(times, variable_values):
+            if value is None:
+                continue
+            variable_samples.append((_parse_timestamp(f"{time_value}+00:00"), float(value)))
+        if len(variable_samples) < 2:
+            return None
+        variable_samples.sort(key=lambda item: item[0])
+        if timestamp < variable_samples[0][0] or timestamp > variable_samples[-1][0]:
+            return None
+        variable_times = np.array([item[0].timestamp() for item in variable_samples], dtype=np.float64)
+        variable_data = np.array([item[1] for item in variable_samples], dtype=np.float64)
+        return float(np.interp(timestamp.timestamp(), variable_times, variable_data))
+
+    wave_height_m = _interpolate_hourly("wave_height")
+    wave_period_s = _interpolate_hourly("wave_period")
+    wave_direction_deg = _interpolate_hourly("wave_direction")
+    wind_wave_height_m = _interpolate_hourly("wind_wave_height")
+    swell_wave_height_m = _interpolate_hourly("swell_wave_height")
+    ocean_current_velocity_kmh = _interpolate_hourly("ocean_current_velocity")
+
+    sea_state_quality = "unknown"
+    sea_state_warning = None
+    if wave_height_m is not None:
+        if wave_height_m >= 2.0:
+            sea_state_quality = "rough"
+            sea_state_warning = (
+                "Wave height is high for shoreline extraction; foam/runup may reduce shoreline precision."
+            )
+        elif wave_height_m >= 1.0:
+            sea_state_quality = "moderate"
+            sea_state_warning = (
+                "Moderate wave height may introduce runup/foam uncertainty in the extracted shoreline."
+            )
+        else:
+            sea_state_quality = "calm"
     return {
         "tide_level": tide_level,
         "source": "open_meteo_marine",
@@ -318,6 +366,14 @@ def _get_tide_open_meteo(timestamp, location):
         "model_grid_latitude": payload.get("latitude"),
         "model_grid_longitude": payload.get("longitude"),
         "model_timezone": payload.get("timezone"),
+        "wave_height_m": wave_height_m,
+        "wave_period_s": wave_period_s,
+        "wave_direction_deg": wave_direction_deg,
+        "wind_wave_height_m": wind_wave_height_m,
+        "swell_wave_height_m": swell_wave_height_m,
+        "ocean_current_velocity_kmh": ocean_current_velocity_kmh,
+        "sea_state_quality": sea_state_quality,
+        "sea_state_warning": sea_state_warning,
     }
 
 
@@ -620,6 +676,14 @@ def validate_tide_data(timestamp, location, method='auto', expected_range=(-2, 5
             'reference_datum': prediction.get('reference_datum'),
             'fallback_used': prediction.get('fallback_used', False),
             'source_detail': prediction.get('source_detail'),
+            'wave_height_m': prediction.get('wave_height_m'),
+            'wave_period_s': prediction.get('wave_period_s'),
+            'wave_direction_deg': prediction.get('wave_direction_deg'),
+            'wind_wave_height_m': prediction.get('wind_wave_height_m'),
+            'swell_wave_height_m': prediction.get('swell_wave_height_m'),
+            'ocean_current_velocity_kmh': prediction.get('ocean_current_velocity_kmh'),
+            'sea_state_quality': prediction.get('sea_state_quality'),
+            'sea_state_warning': prediction.get('sea_state_warning'),
         }
 
     quality = prediction.get('source_quality', 'unknown')
@@ -643,6 +707,14 @@ def validate_tide_data(timestamp, location, method='auto', expected_range=(-2, 5
         'requested_method': prediction.get('requested_method', method),
         'model_grid_latitude': prediction.get('model_grid_latitude'),
         'model_grid_longitude': prediction.get('model_grid_longitude'),
+        'wave_height_m': prediction.get('wave_height_m'),
+        'wave_period_s': prediction.get('wave_period_s'),
+        'wave_direction_deg': prediction.get('wave_direction_deg'),
+        'wind_wave_height_m': prediction.get('wind_wave_height_m'),
+        'swell_wave_height_m': prediction.get('swell_wave_height_m'),
+        'ocean_current_velocity_kmh': prediction.get('ocean_current_velocity_kmh'),
+        'sea_state_quality': prediction.get('sea_state_quality'),
+        'sea_state_warning': prediction.get('sea_state_warning'),
     }
 
 

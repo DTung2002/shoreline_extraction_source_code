@@ -43,6 +43,38 @@ def _sample_array_nearest(array, x, y):
     return float(array[row, col]), row, col
 
 
+def _sample_robust_slope(slope_rise_run, row, col, window_px=0, percentile=50.0):
+    slope_rise_run = np.asarray(slope_rise_run, dtype=np.float32)
+    radius = max(int(round(float(window_px))), 0)
+    row = int(np.clip(row, 0, slope_rise_run.shape[0] - 1))
+    col = int(np.clip(col, 0, slope_rise_run.shape[1] - 1))
+    if radius <= 0:
+        value = float(slope_rise_run[row, col])
+        return value, {
+            "slope_sample_count": 1,
+            "slope_window_std_percent": 0.0,
+        }
+
+    r0 = max(row - radius, 0)
+    r1 = min(row + radius + 1, slope_rise_run.shape[0])
+    c0 = max(col - radius, 0)
+    c1 = min(col + radius + 1, slope_rise_run.shape[1])
+    values = slope_rise_run[r0:r1, c0:c1]
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        value = float(slope_rise_run[row, col])
+        return value, {
+            "slope_sample_count": 1,
+            "slope_window_std_percent": 0.0,
+        }
+
+    value = float(np.percentile(values, float(percentile)))
+    return value, {
+        "slope_sample_count": int(values.size),
+        "slope_window_std_percent": float(np.std(values) * 100.0),
+    }
+
+
 def _smooth_valid_shift_series(shift_px, valid_mask, sigma_vertices):
     shift_px = np.asarray(shift_px, dtype=np.float32)
     valid_mask = np.asarray(valid_mask, dtype=bool)
@@ -93,6 +125,8 @@ def apply_tidal_level_normalization(
     max_shift_m=250.0,
     max_reference_elevation_m=20.0,
     shift_smoothing_sigma_vertices=3.0,
+    robust_slope_window_px=0,
+    robust_slope_percentile=50.0,
 ):
     """
     Shift shoreline vertices between two water levels using local DEM-derived slope.
@@ -119,6 +153,10 @@ def apply_tidal_level_normalization(
         "mean_local_slope_percent": 0.0,
         "shift_profile_smoothed": False,
         "shift_smoothing_sigma_vertices": float(shift_smoothing_sigma_vertices),
+        "robust_slope_window_px": float(robust_slope_window_px),
+        "robust_slope_percentile": float(robust_slope_percentile),
+        "mean_slope_window_std_percent": 0.0,
+        "mean_slope_sample_count": 0.0,
         "geometry_compatible": True,
         "geometry_reason": None,
         "morphological_warping": {
@@ -126,6 +164,7 @@ def apply_tidal_level_normalization(
             "mode": "per_vertex_normal_shift",
             "uses_local_dem_gradient": True,
             "uses_local_beach_slope": True,
+            "uses_robust_slope_window": float(robust_slope_window_px) > 0,
             "formula": "horizontal_shift_m = (source_level_m - target_level_m) / local_slope_rise_run",
             "translation_only": False,
         },
@@ -159,6 +198,8 @@ def apply_tidal_level_normalization(
     shift_samples_m = []
     theoretical_shift_samples_m = []
     slope_samples_percent = []
+    slope_window_std_samples_percent = []
+    slope_sample_counts = []
     shifted_segment_count = 0
 
     for shoreline in shorelines:
@@ -179,7 +220,13 @@ def apply_tidal_level_normalization(
                 metadata["points_skipped"] += 1
                 continue
 
-            local_slope = float(slope_rise_run[row, col])
+            local_slope, slope_window_metadata = _sample_robust_slope(
+                slope_rise_run,
+                row,
+                col,
+                window_px=robust_slope_window_px,
+                percentile=robust_slope_percentile,
+            )
             gradient_xy = np.array([dzdx[row, col], dzdy[row, col]], dtype=np.float32)
             uphill_normal = _orient_normal_uphill(normals[idx], gradient_xy, dem_filled, x, y)
             if uphill_normal is None:
@@ -198,6 +245,8 @@ def apply_tidal_level_normalization(
             shift_samples_m.append(abs(shift_m))
             theoretical_shift_samples_m.append(abs(theoretical_shift_m))
             slope_samples_percent.append(local_slope * 100.0)
+            slope_window_std_samples_percent.append(slope_window_metadata["slope_window_std_percent"])
+            slope_sample_counts.append(slope_window_metadata["slope_sample_count"])
             metadata["points_shifted"] += 1
             shifted_this_line = True
 
@@ -223,6 +272,8 @@ def apply_tidal_level_normalization(
         metadata["mean_theoretical_shift_m"] = float(np.mean(theoretical_shift_samples_m))
         metadata["max_theoretical_shift_m"] = float(np.max(theoretical_shift_samples_m))
         metadata["mean_local_slope_percent"] = float(np.mean(slope_samples_percent))
+        metadata["mean_slope_window_std_percent"] = float(np.mean(slope_window_std_samples_percent))
+        metadata["mean_slope_sample_count"] = float(np.mean(slope_sample_counts))
     else:
         metadata["reason"] = "No shoreline vertices met the DEM/slope criteria for tidal normalization."
         metadata["geometry_compatible"] = False
@@ -251,6 +302,8 @@ def apply_tidal_datum_correction(
     max_shift_m=250.0,
     max_reference_elevation_m=20.0,
     shift_smoothing_sigma_vertices=3.0,
+    robust_slope_window_px=0,
+    robust_slope_percentile=50.0,
 ):
     """
     Shift an instantaneous shoreline toward a target vertical datum using DEM slope.
@@ -267,6 +320,8 @@ def apply_tidal_datum_correction(
         max_shift_m=max_shift_m,
         max_reference_elevation_m=max_reference_elevation_m,
         shift_smoothing_sigma_vertices=shift_smoothing_sigma_vertices,
+        robust_slope_window_px=robust_slope_window_px,
+        robust_slope_percentile=robust_slope_percentile,
     )
     metadata = dict(correction["metadata"])
     metadata["tide_level_m"] = float(tide_level)

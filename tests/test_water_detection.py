@@ -706,6 +706,38 @@ def test_tidal_datum_correction_smooths_sawtooth_shift_profile():
     assert np.std(np.diff(smoothed_shift)) < np.std(np.diff(raw_shift))
 
 
+def test_tidal_datum_correction_records_robust_slope_window_metadata():
+    shoreline = [np.array([[float(col), 50.0] for col in range(20, 80)], dtype=np.float32)]
+    dem = np.zeros((120, 120), dtype=np.float32)
+    for col in range(dem.shape[1]):
+        slope_coeff = 0.02 if col == 50 else 0.10
+        for row in range(dem.shape[0]):
+            dem[row, col] = (row - 50) * slope_coeff
+
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    corrected = apply_tidal_datum_correction(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        tide_level=1.0,
+        target_datum_m=0.0,
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+        robust_slope_window_px=2,
+        robust_slope_percentile=50.0,
+    )
+
+    metadata = corrected["metadata"]
+    assert metadata["applied"]
+    assert metadata["robust_slope_window_px"] == 2.0
+    assert metadata["morphological_warping"]["uses_robust_slope_window"]
+    assert metadata["mean_slope_sample_count"] > 1.0
+
+
 def test_tidal_level_normalization_aligns_reference_to_target_tide():
     shoreline = [np.array([[40.0, 49.0], [60.0, 49.0], [80.0, 49.0]], dtype=np.float32)]
     dem = np.zeros((120, 120), dtype=np.float32)

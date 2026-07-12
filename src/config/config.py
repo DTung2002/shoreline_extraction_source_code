@@ -27,6 +27,8 @@ DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
     "max_shift_m": 250.0,
     "max_reference_elevation_m": 20.0,
     "shift_smoothing_sigma_vertices": 3.0,
+    "robust_slope_window_px": 2,
+    "robust_slope_percentile": 50.0,
 }
 
 DEFAULT_TEMPORAL_REFERENCE_CONFIG = {

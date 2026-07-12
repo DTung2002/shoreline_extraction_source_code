@@ -56,6 +56,13 @@ low-quality harmonic fallback. If the configured `--dem-path` is missing, the
 pipeline falls back to the Copernicus DEM cache so tidal datum correction can
 still use a DEM-supported local slope.
 
+When Open-Meteo Marine is used, the same API request also stores sea-state
+diagnostics (`wave_height`, `wave_period`, swell/wind-wave height, and current
+velocity) in the shoreline metadata. The tidal shift uses a robust local beach
+slope by default: `--tidal-slope-window-px 2` and
+`--tidal-slope-percentile 50` estimate a median DEM slope in a local window
+instead of trusting one potentially noisy DEM pixel.
+
 For highest-accuracy local validation, provide a tide-gauge CSV with columns
 like:
 

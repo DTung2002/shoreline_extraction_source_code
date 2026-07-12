@@ -186,6 +186,14 @@ def _apply_tidal_datum_correction_to_result(
         "tide_source_detail": tide_info.get("source_detail"),
         "tide_model_grid_latitude": tide_info.get("model_grid_latitude"),
         "tide_model_grid_longitude": tide_info.get("model_grid_longitude"),
+        "wave_height_m": tide_info.get("wave_height_m"),
+        "wave_period_s": tide_info.get("wave_period_s"),
+        "wave_direction_deg": tide_info.get("wave_direction_deg"),
+        "wind_wave_height_m": tide_info.get("wind_wave_height_m"),
+        "swell_wave_height_m": tide_info.get("swell_wave_height_m"),
+        "ocean_current_velocity_kmh": tide_info.get("ocean_current_velocity_kmh"),
+        "sea_state_quality": tide_info.get("sea_state_quality"),
+        "sea_state_warning": tide_info.get("sea_state_warning"),
     }
 
     if not tide_info.get("valid", False):
@@ -205,6 +213,8 @@ def _apply_tidal_datum_correction_to_result(
             max_shift_m=config.get("max_shift_m", 250.0),
             max_reference_elevation_m=config.get("max_reference_elevation_m", 20.0),
             shift_smoothing_sigma_vertices=config.get("shift_smoothing_sigma_vertices", 3.0),
+            robust_slope_window_px=config.get("robust_slope_window_px", 0),
+            robust_slope_percentile=config.get("robust_slope_percentile", 50.0),
         )
         updated["shorelines"] = correction["shorelines"]
         tide_metadata.update(correction["metadata"])
@@ -240,6 +250,10 @@ def _normalize_reference_result_to_target_tide(
         "reference_tide_source_quality": reference_metadata.get("tide_source_quality"),
         "target_tide_reference_datum": reference_metadata.get("target_tide_reference_datum"),
         "reference_tide_reference_datum": reference_metadata.get("tide_reference_datum"),
+        "target_wave_height_m": reference_metadata.get("target_wave_height_m"),
+        "reference_wave_height_m": reference_metadata.get("wave_height_m"),
+        "target_sea_state_quality": reference_metadata.get("target_sea_state_quality"),
+        "reference_sea_state_quality": reference_metadata.get("sea_state_quality"),
         "geometry_compatible": True,
     }
     updated_reference = dict(reference_result or {})
@@ -275,6 +289,8 @@ def _normalize_reference_result_to_target_tide(
         max_shift_m=config.get("max_shift_m", 250.0),
         max_reference_elevation_m=config.get("max_reference_elevation_m", 20.0),
         shift_smoothing_sigma_vertices=config.get("shift_smoothing_sigma_vertices", 3.0),
+        robust_slope_window_px=config.get("robust_slope_window_px", 0),
+        robust_slope_percentile=config.get("robust_slope_percentile", 50.0),
     )
     metadata.update(correction["metadata"])
     updated_reference["shorelines"] = correction["shorelines"]
@@ -2997,6 +3013,14 @@ def run_method_suite(
                 "target_tide_source_detail": tide_info.get("source_detail"),
                 "target_tide_model_grid_latitude": tide_info.get("model_grid_latitude"),
                 "target_tide_model_grid_longitude": tide_info.get("model_grid_longitude"),
+                "target_wave_height_m": tide_info.get("wave_height_m"),
+                "target_wave_period_s": tide_info.get("wave_period_s"),
+                "target_wave_direction_deg": tide_info.get("wave_direction_deg"),
+                "target_wind_wave_height_m": tide_info.get("wind_wave_height_m"),
+                "target_swell_wave_height_m": tide_info.get("swell_wave_height_m"),
+                "target_ocean_current_velocity_kmh": tide_info.get("ocean_current_velocity_kmh"),
+                "target_sea_state_quality": tide_info.get("sea_state_quality"),
+                "target_sea_state_warning": tide_info.get("sea_state_warning"),
             }
 
     temporal_probability_result = _build_temporal_probability_candidate(

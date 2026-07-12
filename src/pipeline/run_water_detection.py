@@ -205,6 +205,18 @@ def parse_args():
         help="Only correct shoreline vertices whose local DEM elevation stays within this coastal band.",
     )
     parser.add_argument(
+        "--tidal-slope-window-px",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["robust_slope_window_px"],
+        help="Half-window radius in pixels used to estimate robust local beach slope for tidal correction.",
+    )
+    parser.add_argument(
+        "--tidal-slope-percentile",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["robust_slope_percentile"],
+        help="Percentile of DEM slope values inside the local window used for tidal correction.",
+    )
+    parser.add_argument(
         "--max-reference-tide-delta-m",
         type=float,
         default=DEFAULT_TEMPORAL_REFERENCE_CONFIG["max_reference_tide_delta_m"],
@@ -574,6 +586,14 @@ def _load_temporal_reference_result_remote(
         "tide_source_detail": reference_tide.get("source_detail"),
         "tide_model_grid_latitude": reference_tide.get("model_grid_latitude"),
         "tide_model_grid_longitude": reference_tide.get("model_grid_longitude"),
+        "wave_height_m": reference_tide.get("wave_height_m"),
+        "wave_period_s": reference_tide.get("wave_period_s"),
+        "wave_direction_deg": reference_tide.get("wave_direction_deg"),
+        "wind_wave_height_m": reference_tide.get("wind_wave_height_m"),
+        "swell_wave_height_m": reference_tide.get("swell_wave_height_m"),
+        "ocean_current_velocity_kmh": reference_tide.get("ocean_current_velocity_kmh"),
+        "sea_state_quality": reference_tide.get("sea_state_quality"),
+        "sea_state_warning": reference_tide.get("sea_state_warning"),
         "reference_date": args.reference_date,
         "source_mode": "remote_stac",
         "acquired_at": reference_dt.isoformat() if reference_dt else None,
@@ -624,6 +644,8 @@ def run_pipeline(args, logger):
         "shift_smoothing_sigma_vertices": float(
             DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG.get("shift_smoothing_sigma_vertices", 3.0)
         ),
+        "robust_slope_window_px": float(args.tidal_slope_window_px),
+        "robust_slope_percentile": float(args.tidal_slope_percentile),
     }
     shoreline_refinement_config = {
         **DEFAULT_SHORELINE_REFINEMENT_CONFIG,
@@ -700,9 +722,11 @@ def run_pipeline(args, logger):
     )
     if datum_correction_config["enabled"]:
         logger.info(
-            "Final datum correction: target_datum=%.2f m | min_slope=%.2f%%",
+            "Final datum correction: target_datum=%.2f m | min_slope=%.2f%% | slope_window=%.1f px | slope_percentile=%.1f",
             datum_correction_config["target_datum_m"],
             datum_correction_config["min_slope_percent"],
+            datum_correction_config["robust_slope_window_px"],
+            datum_correction_config["robust_slope_percentile"],
         )
 
     _log_phase(logger, 2, "TEMPORAL REFERENCE PREPARATION")
