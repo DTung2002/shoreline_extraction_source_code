@@ -14,7 +14,7 @@ services:
       - --date
       - "${TARGET_DATE:-2026-03-22}"
       - --reference-date
-      - "${REFERENCE_DATE:-2026-03-02}"
+      - "${REFERENCE_DATE:-2026-05-26}"
       - --dem-path
       - "/app/data/dem/${DEM_FILENAME:-danang_dem.tif}"
       - --enable-tidal-correction

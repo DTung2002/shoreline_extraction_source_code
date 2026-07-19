@@ -7,28 +7,6 @@ MAX_SHORELINE_PROCESSING_PIXELS = 16_000_000
 MAX_CLOSED_CONTOUR_CANDIDATES = 64
 
 
-def _keep_main_ocean_components(mask, min_size_ratio=0.05):
-    """
-    Keep the dominant ocean region based purely on connected area.
-    """
-    mask = np.asarray(mask, dtype=bool)
-    labels = measure.label(mask, connectivity=2)
-    if labels.max() == 0:
-        return mask
-
-    counts = np.bincount(labels.ravel())
-    counts[0] = 0
-    if len(counts) == 1:
-        return mask
-
-    max_area = counts.max()
-    if max_area == 0:
-        return mask
-
-    valid_labels = [label for label in range(1, len(counts)) if counts[label] >= min_size_ratio * max_area]
-    return np.isin(labels, valid_labels)
-
-
 def _keep_coastal_connected(mask, border_width=3, min_border_touch=100, min_island_area=5000):
     """
     Keep water components that touch the image border substantially or are large islands.

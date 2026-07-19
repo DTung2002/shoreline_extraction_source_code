@@ -104,18 +104,6 @@ def _index_to_probability(index_field, threshold):
     return np.clip(pseudo_prob, 0.0, 1.0).astype(np.float32)
 
 
-def _build_index_scene_inputs(scene_inputs, index_field, threshold):
-    pseudo_prob = _index_to_probability(index_field, threshold)
-    baseline_scene_inputs = dict(scene_inputs)
-    baseline_scene_inputs["prob"] = pseudo_prob
-    baseline_scene_inputs["prob_observed"] = pseudo_prob.copy()
-    land_mask = np.asarray(scene_inputs.get("land_mask"), dtype=bool).copy()
-    valid_mask = np.asarray(scene_inputs.get("clear_mask"), dtype=bool) & (~np.asarray(scene_inputs.get("nodata_mask"), dtype=bool))
-    land_mask |= valid_mask & (np.asarray(index_field, dtype=np.float32) < float(threshold))
-    baseline_scene_inputs["land_mask"] = land_mask
-    return baseline_scene_inputs
-
-
 def _keep_border_connected_water(mask, border_width=2, min_size=64):
     mask = np.asarray(mask, dtype=bool)
     if not np.any(mask):

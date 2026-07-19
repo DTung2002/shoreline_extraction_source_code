@@ -17,26 +17,6 @@ def save_rgb_png(rgb, output_path):
     return output_path
 
 
-def open_output(path, logger=None, enabled=False):
-    path = Path(path).resolve()
-    if not enabled:
-        return False
-    try:
-        if os.name == "nt":
-            os.startfile(path)
-        else:
-            import webbrowser
-
-            webbrowser.open(path.as_uri())
-        if logger is not None:
-            logger.info("Opened output: %s", path)
-        return True
-    except Exception as exc:
-        if logger is not None:
-            logger.warning("Could not open output %s: %s", path, exc)
-        return False
-
-
 def write_phase_dashboard(
     output_path,
     *,
@@ -44,9 +24,93 @@ def write_phase_dashboard(
     source_label,
     phase_images,
     selection_reason,
+    tidal_summary=None,
 ):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _format_metric_value(value, suffix="", precision=2):
+        if value is None:
+            return "N/A"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        if isinstance(value, (int, float, np.integer, np.floating)):
+            if not np.isfinite(float(value)):
+                return "N/A"
+            text = f"{float(value):.{precision}f}"
+            return f"{text}{suffix}"
+        text = str(value)
+        return html.escape(text) if text else "N/A"
+
+    def _tidal_metric_definitions(summary):
+        summary = summary or {}
+        if not summary:
+            return []
+        return [
+            ("Muc nuoc muc tieu", _format_metric_value(summary.get("target_tide_level_m"), " m")),
+            ("Muc nuoc tham chieu", _format_metric_value(summary.get("reference_tide_level_m"), " m")),
+            ("Chenh lech muc nuoc", _format_metric_value(summary.get("tide_delta_abs_m"), " m")),
+            ("Dich chuan datum", _format_metric_value(summary.get("datum_tide_delta_m"), " m")),
+            ("Dich chuyen TB", _format_metric_value(summary.get("mean_abs_shift_m"), " m")),
+            ("Dich chuyen lon nhat", _format_metric_value(summary.get("max_abs_shift_m"), " m")),
+            ("Do doc TB", _format_metric_value(summary.get("mean_local_slope_percent"), "%")),
+            ("Diem da dich chuyen", _format_metric_value(summary.get("points_shifted"), precision=0)),
+            ("Diem bi bo qua", _format_metric_value(summary.get("points_skipped"), precision=0)),
+            ("Diem cham nguong", _format_metric_value(summary.get("points_clipped_to_max_shift"), precision=0)),
+        ]
+
+    def _render_metric_grid(metrics, class_name="metrics"):
+        if not metrics:
+            return ""
+        metric_items = "\n".join(
+            f"""
+            <div class="metric">
+              <span class="metric__label">{html.escape(label)}</span>
+              <strong>{value}</strong>
+            </div>
+            """
+            for label, value in metrics
+        )
+        return f"""
+      <div class="{html.escape(class_name)}">
+        {metric_items}
+      </div>
+        """
+
+    def _render_tidal_summary(summary):
+        summary = summary or {}
+        if not summary:
+            return ""
+        source_bits = [
+            ("Method", summary.get("tide_method")),
+            ("Target source", summary.get("target_tide_source")),
+            ("Reference source", summary.get("reference_tide_source")),
+            ("Quality", summary.get("target_tide_source_quality")),
+            ("Datum", summary.get("target_tide_reference_datum")),
+        ]
+        source_text = " | ".join(
+            f"{label}: {value}"
+            for label, value in source_bits
+            if value not in (None, "")
+        )
+        warning = summary.get("warning") or summary.get("target_tide_warning") or summary.get("reference_tide_warning")
+        warning_html = (
+            f'<p class="tidal__warning">{html.escape(str(warning))}</p>'
+            if warning
+            else ""
+        )
+        return f"""
+    <section class="tidal" aria-label="Tidal calculation summary">
+      <div class="tidal__header">
+        <span class="hero__eyebrow">Thong so cap nhat</span>
+        <h2>Cap nhat tinh toan thuy trieu</h2>
+        <p>{html.escape(source_text) if source_text else "Tide metadata unavailable."}</p>
+      </div>
+      {warning_html}
+    </section>
+        """
+
+    tidal_summary_html = _render_tidal_summary(tidal_summary)
 
     cards = []
     for phase in phase_images:
@@ -54,7 +118,12 @@ def write_phase_dashboard(
         relative_path = Path(os.path.relpath(image_path, output_path.parent)).as_posix()
         phase_number = int(phase["number"])
         phase_title_escaped = html.escape(str(phase["title"]))
-        phase_desc_escaped = html.escape(str(phase["description"]))
+        phase_desc = str(phase.get("description") or "").strip()
+        phase_desc_html = f"<p>{html.escape(phase_desc)}</p>" if phase_desc else ""
+        phase_metrics = phase.get("metrics") or []
+        if not phase_metrics and phase_number == 4:
+            phase_metrics = _tidal_metric_definitions(tidal_summary)
+        phase_metrics_html = _render_metric_grid(phase_metrics, "metrics metrics--card")
         cards.append(
             f"""
             <article class="card" data-image="{html.escape(relative_path)}" data-title="{phase_title_escaped}">
@@ -66,7 +135,8 @@ def write_phase_dashboard(
               <div class="card__body">
                 <span class="card__phase">Phase {phase_number} / 4</span>
                 <h2>{phase_title_escaped}</h2>
-                <p>{phase_desc_escaped}</p>
+                {phase_desc_html}
+                {phase_metrics_html}
               </div>
             </article>
             """
@@ -163,6 +233,83 @@ def write_phase_dashboard(
       background: var(--surface-2);
       border-radius: var(--radius-sm);
       border-left: 3px solid var(--accent);
+    }}
+
+    .tidal {{
+      padding: 28px 5vw 8px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-1);
+    }}
+
+    .tidal__header {{
+      max-width: 960px;
+      margin-bottom: 18px;
+    }}
+
+    .tidal__header h2 {{
+      font-family: "Newsreader", Georgia, serif;
+      font-size: 1.45rem;
+      font-weight: 550;
+      margin-bottom: 4px;
+    }}
+
+    .tidal__header p,
+    .tidal__warning {{
+      color: var(--ink-dim);
+      font-size: .86rem;
+    }}
+
+    .metrics {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      max-width: 1120px;
+      margin-bottom: 16px;
+    }}
+
+    .metric {{
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      background: var(--surface-0);
+      min-width: 0;
+    }}
+
+    .metric__label {{
+      display: block;
+      color: var(--ink-dim);
+      font-size: .72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      margin-bottom: 3px;
+    }}
+
+    .metric strong {{
+      display: block;
+      font-size: 1.05rem;
+      font-weight: 650;
+      word-break: break-word;
+    }}
+
+    .metrics--card {{
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 14px;
+      margin-bottom: 0;
+      max-width: none;
+    }}
+
+    .metrics--card .metric {{
+      padding: 9px 10px;
+    }}
+
+    .metrics--card .metric__label {{
+      font-size: .62rem;
+      line-height: 1.25;
+    }}
+
+    .metrics--card .metric strong {{
+      font-size: .92rem;
     }}
 
     /* ── Grid ───────────────────────────────────────────── */
@@ -333,10 +480,16 @@ def write_phase_dashboard(
     /* ── Responsive ─────────────────────────────────────── */
     @media (max-width: 800px) {{
       .grid {{ grid-template-columns: 1fr; }}
+      .metrics {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
       .hero {{ padding: 32px 5vw 24px; }}
       .hero h1 {{ font-size: 1.7rem; }}
       .lightbox {{ padding: 16px; }}
       .lightbox__panel {{ max-width: 98vw; }}
+    }}
+
+    @media (max-width: 520px) {{
+      .metrics {{ grid-template-columns: 1fr; }}
+      .metrics--card {{ grid-template-columns: 1fr; }}
     }}
   </style>
 </head>
@@ -350,6 +503,8 @@ def write_phase_dashboard(
     </div>
     <div class="hero__reason">{html.escape(str(selection_reason))}</div>
   </header>
+
+  {tidal_summary_html}
 
   <main class="grid">{''.join(cards)}</main>
 

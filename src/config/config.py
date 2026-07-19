@@ -33,6 +33,32 @@ DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
 
 DEFAULT_TEMPORAL_REFERENCE_CONFIG = {
     "max_reference_tide_delta_m": 1.0,
+    "probability_candidate_guide": {
+        "missing_distance_px": 25.0,
+        "allow_clear_supplement": True,
+        "max_endpoint_distance_m": 650.0,
+        "max_bridge_length_m": 3000.0,
+        "min_cloud_bridge_ratio": 0.05,
+        "post_supplement_max_bridge_length_m": 2600.0,
+        "post_supplement_min_cloud_ratio": 0.04,
+        "clear_supplement_openness_radius_px": 70,
+        "clear_supplement_min_mean_water_fraction": 0.30,
+    },
+    "post_preservation_guide": {
+        "missing_distance_px": 45.0,
+        "allow_clear_supplement": True,
+        "max_endpoint_distance_m": 650.0,
+        "max_bridge_length_m": 3000.0,
+        "min_cloud_bridge_ratio": 0.05,
+        "post_supplement_max_bridge_length_m": 2600.0,
+        "post_supplement_min_cloud_ratio": 0.04,
+        "clear_supplement_openness_radius_px": 70,
+        "clear_supplement_min_mean_water_fraction": 0.30,
+    },
+    "final_gap_bridge": {
+        "cloud_influence_buffer_px": 18,
+    },
+    "temporal_candidate_min_points_after_bridge": 700,
 }
 
 DEFAULT_SHORELINE_REFINEMENT_CONFIG = {

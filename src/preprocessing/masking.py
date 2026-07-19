@@ -7,6 +7,17 @@ from src.io.s2_reader import read_band
 from src.preprocessing.radiometric import to_reflectance
 
 
+SCL_BLOCKED_CLASSES = (0, 1, 3, 8, 9, 10, 11)
+
+
+def build_scl_clear_mask(scl):
+    """
+    Convert Sentinel-2 SCL classes into a clear-pixel mask.
+    """
+    scl_classes = np.rint(np.asarray(scl)).astype(np.int16)
+    return ~np.isin(scl_classes, SCL_BLOCKED_CLASSES)
+
+
 def load_clear_mask(safe_path, reference_profile):
     """
     Load the SCL/QA mask if available and resample it to match the reference resolution.
@@ -19,8 +30,7 @@ def load_clear_mask(safe_path, reference_profile):
             target_profile=reference_profile,
             resampling=Resampling.nearest,
         )
-        blocked_classes = (0, 1, 3, 8, 9, 10, 11)
-        return ~np.isin(scl, blocked_classes)
+        return build_scl_clear_mask(scl)
     except FileNotFoundError:
         pass
 

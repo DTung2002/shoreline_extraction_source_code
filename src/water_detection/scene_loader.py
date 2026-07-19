@@ -2,6 +2,7 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+from rasterio.enums import Resampling
 from rasterio.windows import Window, transform as window_transform
 
 from src.config.config import DEFAULT_SLOPE_LOGIT_CONFIG, DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG
@@ -11,11 +12,13 @@ from src.io.s2_reader import (
     get_band_profile_remote,
     load_s2_bands,
     load_s2_bands_remote,
+    read_band_remote,
 )
 from src.model.probability import compute_probability, compute_slope_logit_penalty
 from src.preprocessing.aoi import calculate_crop_window
 from src.preprocessing.masking import (
     build_clear_mask,
+    build_scl_clear_mask,
     build_land_mask,
     load_clear_mask,
 )
@@ -81,6 +84,16 @@ def _infer_scene_cache_key(safe_path, profile):
     safe_path = Path(safe_path)
     scene_name = safe_path.name[:-5] if safe_path.name.upper().endswith(".SAFE") else safe_path.stem
     return f"{scene_name}_{profile['width']}x{profile['height']}"
+
+
+def _load_remote_scl_clear_mask(asset_urls, profile):
+    scl_data, _ = read_band_remote(
+        asset_urls,
+        "SCL",
+        target_profile=profile,
+        resampling=Resampling.nearest,
+    )
+    return build_scl_clear_mask(scl_data)
 
 
 def _resolve_scene_dem_layers(
@@ -322,12 +335,7 @@ def load_water_detection_scene_remote(
     qa_clear_mask = None
     if clear_mask_source == "scl_or_qa":
         try:
-            from src.io.s2_reader import read_band_remote
-            scl_data, _ = read_band_remote(asset_urls, "SCL", target_profile=profile, resampling=None)
-            # SCL classes to mask: 0 (no data), 1 (saturated), 3 (cloud shadow),
-            # 8/9/10 (cloud), 11 (snow)
-            blocked_classes = (0, 1, 3, 8, 9, 10, 11)
-            qa_clear_mask = ~np.isin(scl_data, blocked_classes)
+            qa_clear_mask = _load_remote_scl_clear_mask(asset_urls, profile)
         except (FileNotFoundError, Exception):
             qa_clear_mask = None
 

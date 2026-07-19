@@ -13,7 +13,7 @@ Create these files in the project root.
 
 ```env
 TARGET_DATE=2026-03-22
-REFERENCE_DATE=2026-03-02
+REFERENCE_DATE=2026-05-26
 DEM_FILENAME=danang_dem.tif
 MEMORY_PROFILE=2.5gb
 ```
@@ -46,7 +46,7 @@ docker compose run --rm --build shoreline
 This service runs the equivalent of:
 
 ```powershell
-docker run --rm --dns 8.8.8.8 -v ${PWD}/data/output:/app/data/output -v ${PWD}/data/dem:/app/data/dem --env-file .env.copernicus tung02/shoreline-extraction:latest --date "2026-03-22" --reference-date "2026-03-02" --dem-path "/app/data/dem/danang_dem.tif" --enable-tidal-correction --memory-profile "2.5gb"
+docker run --rm --dns 8.8.8.8 -v ${PWD}/data/output:/app/data/output -v ${PWD}/data/dem:/app/data/dem --env-file .env.copernicus tung02/shoreline-extraction:latest --date "2026-03-22" --reference-date "2026-05-26" --dem-path "/app/data/dem/danang_dem.tif" --enable-tidal-correction --memory-profile "2.5gb"
 ```
 
 The pipeline now uses `--tide-method auto` by default. `auto` prefers a local
@@ -76,7 +76,7 @@ Then run with:
 
 ```powershell
 $env:TIDE_OBSERVATION_CSV="data/tide/danang_water_level.csv"
-conda run -n shoreline python -m src.pipeline.run_water_detection --date "2026-03-22" --reference-date "2026-03-02" --enable-tidal-correction --tide-method auto --memory-profile "2.5gb"
+conda run -n shoreline python -m src.pipeline.run_water_detection --date "2026-03-22" --reference-date "2026-05-26" --enable-tidal-correction --tide-method auto --memory-profile "2.5gb"
 ```
 
 ### Open the HTML dashboard after success

@@ -16,6 +16,7 @@ from src.analysis.visualize import (
 )
 from src.config.config import (
     DEFAULT_SHORELINE_REFINEMENT_CONFIG,
+    DEFAULT_TEMPORAL_REFERENCE_CONFIG,
     DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG,
     DEFAULT_UPSAMPLE,
 )
@@ -1482,7 +1483,6 @@ def _apply_temporal_reference_guide(
     post_supplement_min_cloud_ratio=0.08,
     clear_supplement_openness_radius_px=None,
     clear_supplement_min_mean_water_fraction=None,
-    clear_supplement_max_col_fraction=None,
     max_reference_tide_delta_m=1.0,
 ):
     if reference_result is None:
@@ -1525,7 +1525,6 @@ def _apply_temporal_reference_guide(
         "cloud_influence_buffer_px": int(cloud_influence_buffer_px),
         "dropped_unanchored_supplement_segments": 0,
         "dropped_low_openness_clear_supplement_segments": 0,
-        "dropped_outside_clear_supplement_roi_segments": 0,
         "dropped_tide_mismatched_clear_supplement_segments": 0,
         "reference": reference_metadata or {},
         "reference_tide_normalization": reference_tide_normalization,
@@ -1602,7 +1601,6 @@ def _apply_temporal_reference_guide(
         max_anchor_distance_px=max_anchor_distance_px,
     )
     dropped_low_openness_clear = 0
-    dropped_outside_clear_roi = 0
     dropped_tide_mismatched_clear = 0
     if (
         supplements
@@ -1620,19 +1618,11 @@ def _apply_temporal_reference_guide(
     if (
         allow_clear_supplement
         and supplements
-        and (
-            clear_supplement_max_col_fraction is not None
-            or (
-                clear_supplement_openness_radius_px is not None
-                and clear_supplement_min_mean_water_fraction is not None
-            )
-        )
+        and clear_supplement_openness_radius_px is not None
+        and clear_supplement_min_mean_water_fraction is not None
     ):
         display_field = np.asarray(target.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
         target_water_mask = display_field >= 0.5
-        max_clear_supplement_col = None
-        if clear_supplement_max_col_fraction is not None:
-            max_clear_supplement_col = clear_mask.shape[1] * float(clear_supplement_max_col_fraction)
         filtered_supplements = []
         for segment in supplements:
             is_clear_supplement = _sample_mask_ratio_along_coords(
@@ -1640,12 +1630,6 @@ def _apply_temporal_reference_guide(
                 segment,
             ) >= 0.5
             if not is_clear_supplement:
-                filtered_supplements.append(segment)
-                continue
-            if max_clear_supplement_col is not None and float(np.max(segment[:, 0])) > max_clear_supplement_col:
-                dropped_outside_clear_roi += 1
-                continue
-            if clear_supplement_openness_radius_px is None or clear_supplement_min_mean_water_fraction is None:
                 filtered_supplements.append(segment)
                 continue
             kept, dropped = _filter_segments_by_local_water_openness(
@@ -1680,7 +1664,6 @@ def _apply_temporal_reference_guide(
     metadata["supplement_segments"] = len(supplements)
     metadata["dropped_unanchored_supplement_segments"] = int(dropped_unanchored)
     metadata["dropped_low_openness_clear_supplement_segments"] = int(dropped_low_openness_clear)
-    metadata["dropped_outside_clear_supplement_roi_segments"] = int(dropped_outside_clear_roi)
     metadata["dropped_tide_mismatched_clear_supplement_segments"] = int(dropped_tide_mismatched_clear)
     metadata["cloud_supplement_segments"] = sum(
         _sample_mask_ratio_along_coords(cloud_supplement_mask, segment) >= 0.5
@@ -1742,16 +1725,7 @@ def _build_temporal_probability_candidate(
         target_method="water_probability",
         metadata_key="temporal_reference_guide",
         max_reference_tide_delta_m=max_reference_tide_delta_m,
-        missing_distance_px=25.0,
-        allow_clear_supplement=True,
-        max_endpoint_distance_m=650.0,
-        max_bridge_length_m=3000.0,
-        min_cloud_bridge_ratio=0.05,
-        post_supplement_max_bridge_length_m=2600.0,
-        post_supplement_min_cloud_ratio=0.04,
-        clear_supplement_openness_radius_px=70,
-        clear_supplement_min_mean_water_fraction=0.30,
-        clear_supplement_max_col_fraction=0.40,
+        **DEFAULT_TEMPORAL_REFERENCE_CONFIG["probability_candidate_guide"],
     )
     guided = guided_results.get("water_probability")
     if guided is None:
@@ -1774,11 +1748,17 @@ def _build_temporal_probability_candidate(
     postprocess["source_method"] = "water_probability"
     postprocess["final_output_segments"] = len(temporal.get("shorelines", []))
     temporal["postprocess"] = postprocess
-    temporal = _prune_short_shoreline_branches(temporal, min_points=700)
     temporal = _apply_final_temporal_gap_bridge(
         temporal,
         scene_inputs,
         temporal_reference_result,
+        temporal_reference_metadata=temporal_reference_metadata,
+        datum_correction_config=scene_inputs.get("datum_correction_config"),
+        **DEFAULT_TEMPORAL_REFERENCE_CONFIG["final_gap_bridge"],
+    )
+    temporal = _prune_short_shoreline_branches(
+        temporal,
+        min_points=DEFAULT_TEMPORAL_REFERENCE_CONFIG["temporal_candidate_min_points_after_bridge"],
     )
     return temporal
 
@@ -1960,7 +1940,10 @@ def _apply_final_temporal_gap_bridge(
     scene_inputs,
     temporal_reference_result,
     *,
+    temporal_reference_metadata=None,
+    datum_correction_config=None,
     metadata_key="final_temporal_gap_bridge",
+    cloud_influence_buffer_px=18,
 ):
     if temporal_reference_result is None:
         return result
@@ -1969,15 +1952,26 @@ def _apply_final_temporal_gap_bridge(
     if clear_mask.size == 0:
         return result
 
+    guide_result = temporal_reference_result
+    guide_tide_normalization = None
+    if temporal_reference_metadata is not None:
+        guide_result, guide_tide_normalization = _normalize_reference_result_to_target_tide(
+            temporal_reference_result,
+            scene_inputs,
+            temporal_reference_metadata,
+            datum_correction_config=datum_correction_config,
+        )
+
     display_field = np.asarray(result.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
     observed_transition_support = _dilate_mask(
         _transition_support_mask(display_field, clear_mask, radius_px=10.0, threshold=0.5),
         18,
     )
+    cloud_influence = _dilate_mask(~clear_mask, cloud_influence_buffer_px)
     bridge = _bridge_shorelines_with_guide(
         result.get("shorelines", []),
-        temporal_reference_result.get("shorelines", []),
-        cloud_mask=~clear_mask,
+        (guide_result or {}).get("shorelines", []),
+        cloud_mask=cloud_influence,
         profile=scene_inputs.get("profile"),
         max_endpoint_distance_m=1200.0,
         max_bridge_length_m=9000.0,
@@ -1985,6 +1979,9 @@ def _apply_final_temporal_gap_bridge(
         clear_support_mask=observed_transition_support,
         max_unsupported_clear_ratio=0.30,
     )
+    bridge["metadata"]["cloud_influence_buffer_px"] = int(cloud_influence_buffer_px)
+    if guide_tide_normalization is not None:
+        bridge["metadata"]["guide_tide_normalization"] = guide_tide_normalization
 
     updated = dict(result)
     postprocess = dict(updated.get("postprocess") or {})
@@ -3157,16 +3154,7 @@ def run_method_suite(
                     datum_correction_config=datum_config,
                     metadata_key="post_preservation_temporal_bridge",
                     max_reference_tide_delta_m=max_reference_tide_delta_m,
-                    missing_distance_px=45.0,
-                    allow_clear_supplement=True,
-                    max_endpoint_distance_m=650.0,
-                    max_bridge_length_m=3000.0,
-                    min_cloud_bridge_ratio=0.05,
-                    post_supplement_max_bridge_length_m=2600.0,
-                    post_supplement_min_cloud_ratio=0.04,
-                    clear_supplement_openness_radius_px=70,
-                    clear_supplement_min_mean_water_fraction=0.30,
-                    clear_supplement_max_col_fraction=0.40,
+                    **DEFAULT_TEMPORAL_REFERENCE_CONFIG["post_preservation_guide"],
                 )
 
     return results

@@ -70,16 +70,6 @@ def test_get_copernicus_access_token_requires_credentials(tmp_path):
 def test_read_band_remote_adds_copernicus_auth_header(monkeypatch):
     captured = {}
 
-    class DummyEnv:
-        def __init__(self, **kwargs):
-            captured["env"] = kwargs
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
     class DummyDataset:
         count = 1
 
@@ -101,8 +91,28 @@ def test_read_band_remote_adds_copernicus_auth_header(monkeypatch):
         def read(self, index, window=None, out_shape=None, resampling=None):
             return np.ones((2, 2), dtype=np.uint16)
 
-    monkeypatch.setattr(s2_reader, "get_copernicus_access_token", lambda: "secret-token")
-    monkeypatch.setattr(s2_reader.rasterio, "Env", DummyEnv)
+    class DummyResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            yield b"dummy jp2 bytes"
+
+    def fake_get(url, headers, stream, timeout):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["stream"] = stream
+        captured["timeout"] = timeout
+        return DummyResponse()
+
+    monkeypatch.setattr(s2_reader, "get_copernicus_access_token", lambda force_refresh=False: "secret-token")
+    monkeypatch.setattr(s2_reader.requests, "get", fake_get)
     monkeypatch.setattr(s2_reader.rasterio, "open", lambda href: DummyDataset())
 
     data, profile = s2_reader.read_band_remote(
@@ -117,7 +127,8 @@ def test_read_band_remote_adds_copernicus_auth_header(monkeypatch):
 
     assert data.shape == (2, 2)
     assert profile["driver"] == "JP2OpenJPEG"
-    assert captured["env"]["GDAL_HTTP_HEADERS"] == "Authorization: Bearer secret-token"
+    assert captured["headers"]["Authorization"] == "Bearer secret-token"
+    assert captured["stream"] is True
 
 
 def test_get_band_profile_remote_skips_auth_for_public_assets(monkeypatch):

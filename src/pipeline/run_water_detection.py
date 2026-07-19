@@ -123,6 +123,122 @@ def clean_postprocessing_stale_outputs(output_root=POSTPROCESSING_ROOT):
     return removed
 
 
+def _first_present(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _json_scalar(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _build_tidal_run_summary(final_result, fallback_reference_metadata=None):
+    postprocess = final_result.get("postprocess") or {}
+    datum = postprocess.get("tidal_datum_correction") or {}
+    guide = postprocess.get("temporal_reference_guide") or {}
+    reference = guide.get("reference") or fallback_reference_metadata or {}
+    dynamics = guide.get("tidal_dynamics") or {}
+    reference_normalization = (
+        guide.get("reference_tide_normalization")
+        or dynamics.get("reference_tide_normalization")
+        or {}
+    )
+
+    target_tide = _first_present(
+        dynamics.get("target_tide_level_m"),
+        reference_normalization.get("target_tide_level_m"),
+        reference.get("target_tide_level_m"),
+        datum.get("tide_level_m"),
+    )
+    reference_tide = _first_present(
+        dynamics.get("reference_tide_level_m"),
+        reference_normalization.get("reference_tide_level_m"),
+        reference.get("tide_level_m"),
+    )
+    tide_delta = _first_present(dynamics.get("tide_delta_abs_m"))
+    if tide_delta is None and target_tide is not None and reference_tide is not None:
+        tide_delta = abs(float(target_tide) - float(reference_tide))
+
+    summary = {
+        "target_tide_level_m": target_tide,
+        "reference_tide_level_m": reference_tide,
+        "tide_delta_abs_m": tide_delta,
+        "tide_method": _first_present(
+            dynamics.get("tide_method"),
+            reference_normalization.get("tide_method"),
+            datum.get("tide_method"),
+            reference.get("target_tide_method"),
+            reference.get("tide_method"),
+        ),
+        "target_tide_valid": _first_present(
+            dynamics.get("target_tide_valid"),
+            reference_normalization.get("target_tide_valid"),
+            reference.get("target_tide_valid"),
+            datum.get("tide_valid"),
+        ),
+        "reference_tide_valid": _first_present(
+            dynamics.get("reference_tide_valid"),
+            reference_normalization.get("reference_tide_valid"),
+            reference.get("tide_valid"),
+        ),
+        "target_tide_source": _first_present(
+            dynamics.get("target_tide_source"),
+            reference_normalization.get("target_tide_source"),
+            datum.get("tide_source"),
+            reference.get("target_tide_source"),
+        ),
+        "reference_tide_source": _first_present(
+            dynamics.get("reference_tide_source"),
+            reference_normalization.get("reference_tide_source"),
+            reference.get("tide_source"),
+        ),
+        "target_tide_source_quality": _first_present(
+            dynamics.get("target_tide_source_quality"),
+            reference_normalization.get("target_tide_source_quality"),
+            datum.get("tide_source_quality"),
+            reference.get("target_tide_source_quality"),
+        ),
+        "reference_tide_source_quality": _first_present(
+            dynamics.get("reference_tide_source_quality"),
+            reference_normalization.get("reference_tide_source_quality"),
+            reference.get("tide_source_quality"),
+        ),
+        "target_tide_reference_datum": _first_present(
+            dynamics.get("target_tide_reference_datum"),
+            reference_normalization.get("target_tide_reference_datum"),
+            datum.get("tide_reference_datum"),
+            reference.get("target_tide_reference_datum"),
+        ),
+        "reference_tide_reference_datum": _first_present(
+            dynamics.get("reference_tide_reference_datum"),
+            reference_normalization.get("reference_tide_reference_datum"),
+            reference.get("tide_reference_datum"),
+        ),
+        "target_tide_warning": _first_present(reference.get("target_tide_warning"), datum.get("warning")),
+        "reference_tide_warning": reference.get("tide_warning"),
+        "warning": datum.get("warning"),
+        "datum_correction_applied": datum.get("applied", False),
+        "target_datum_m": datum.get("target_datum_m"),
+        "datum_tide_delta_m": datum.get("tide_delta_m"),
+        "mean_abs_shift_m": datum.get("mean_abs_shift_m"),
+        "max_abs_shift_m": datum.get("max_abs_shift_m"),
+        "mean_theoretical_shift_m": datum.get("mean_theoretical_shift_m"),
+        "max_theoretical_shift_m": datum.get("max_theoretical_shift_m"),
+        "mean_local_slope_percent": datum.get("mean_local_slope_percent"),
+        "points_shifted": datum.get("points_shifted"),
+        "points_skipped": datum.get("points_skipped"),
+        "points_clipped_to_max_shift": datum.get("points_clipped_to_max_shift"),
+        "reference_tide_normalization_applied": reference_normalization.get("applied", False),
+        "reference_mean_abs_shift_m": reference_normalization.get("mean_abs_shift_m"),
+        "reference_max_abs_shift_m": reference_normalization.get("max_abs_shift_m"),
+    }
+    return {key: _json_scalar(value) for key, value in summary.items()}
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Run the Docker-focused remote STAC shoreline extraction pipeline."
@@ -761,6 +877,14 @@ def run_pipeline(args, logger):
     shoreline_selection = select_recommended_shoreline(results)
     selected_method = shoreline_selection["selected_method"]
     final_result = results[selected_method]
+    final_tidal_summary = _build_tidal_run_summary(
+        final_result,
+        fallback_reference_metadata=temporal_reference_metadata,
+    )
+    shoreline_selection = {
+        **shoreline_selection,
+        "tidal_summary": final_tidal_summary,
+    }
     logger.info("Selected method: %s", selected_method)
     logger.info("Reason: %s", shoreline_selection["selection_reason"])
 
@@ -815,8 +939,8 @@ def run_pipeline(args, logger):
         phase_images.append(
             {
                 "number": 4,
-                "title": "Tidal correction before/after",
-                "description": "Overlay of the shoreline geometry before and after final tidal datum correction.",
+                "title": "Cap nhat hieu chinh thuy trieu",
+                "description": "",
                 "path": tidal_overlay_path,
             }
         )
@@ -827,6 +951,7 @@ def run_pipeline(args, logger):
         source_label="Remote STAC COG / HTTP range GET",
         phase_images=phase_images,
         selection_reason=shoreline_selection["selection_reason"],
+        tidal_summary=final_tidal_summary,
     )
     dashboard_aliases = _publish_dashboard_aliases(dashboard_path)
 
@@ -850,7 +975,11 @@ def run_pipeline(args, logger):
         "shoreline_selection": shoreline_selection,
         "postprocessed_shoreline": final_result,
         "final_outputs": final_outputs,
-        "temporal_reference": temporal_reference_metadata,
+        "temporal_reference": (
+            ((final_result.get("postprocess") or {}).get("temporal_reference_guide") or {}).get("reference")
+            or temporal_reference_metadata
+        ),
+        "tidal_summary": final_tidal_summary,
         "phase_dashboard": dashboard_path,
         "phase_dashboard_aliases": dashboard_aliases,
     }
