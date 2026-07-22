@@ -115,6 +115,22 @@ data/output/shoreline_pipeline_demo.html
 
 The second file is a stable alias added to make host-side opening more reliable.
 
+## Paper Preparation Package
+
+The repository includes a five-section English manuscript outline, a Vietnamese
+application-upgrade plan, metadata-backed tables, and six English draft
+figures under `docs/paper/`.
+
+Refresh the figures and tables from the latest stored pipeline outputs with:
+
+```powershell
+.\scripts\paper\render_paper_assets.ps1
+```
+
+The renderer does not rerun the remote pipeline. It reads the latest PNG, JSON,
+and log artifacts under `data/output/postprocessing` and keeps correction
+diagnostics separate from independent accuracy metrics.
+
 ## Tidal-Correction Test Only
 
 Run only the isolated tidal-correction test with:

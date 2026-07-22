@@ -1,0 +1,24 @@
+{
+  "purpose": "Paper-planning assets derived from the latest local pipeline outputs",
+  "figures": [
+    "docs/paper/figures/fig01_study_area_and_data.png",
+    "docs/paper/figures/fig02_processing_workflow.png",
+    "docs/paper/figures/fig03_representative_outputs.png",
+    "docs/paper/figures/fig04_method_and_tide_comparison.png",
+    "docs/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png",
+    "docs/paper/figures/fig06_operational_upgrade_framework.png"
+  ],
+  "tables": [
+    "docs/paper/tables/table01_data_inventory.md",
+    "docs/paper/tables/table02_method_configuration.md",
+    "docs/paper/tables/table03_current_run_results.md",
+    "docs/paper/tables/table04_comparison_protocol.md"
+  ],
+  "source_files": [
+    "data/output/postprocessing/json/postprocessing_selection.json",
+    "data/output/postprocessing/json/postprocessed_metadata.json",
+    "data/output/postprocessing/json/target_water_probability_metadata.json",
+    "data/output/postprocessing/logs/run_water_detection.log"
+  ],
+  "evidence_warning": "Correction magnitude and continuity diagnostics are not independent positional-accuracy metrics."
+}
