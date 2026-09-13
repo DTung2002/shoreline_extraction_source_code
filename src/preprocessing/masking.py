@@ -102,9 +102,9 @@ def build_clear_mask(b02, b03, b04, nir, swir, qa_clear_mask=None):
     clear_mask = ~cloud_mask
     return clear_mask
 
-def inpaint_cloudy_prob(prob, clear_mask, nearest_clear_indices=None):
+def inpaint_cloudy_water_score(water_score, clear_mask, nearest_clear_indices=None):
     """
-    Fill cloudy / masked pixels in the probability map by copying the value
+    Fill cloudy / masked pixels in the water_score map by copying the value
     of the nearest spatially-clear pixel (EDT nearest-neighbour inpainting).
 
     This prevents cloud regions from being hard-coded to 0 (False land),
@@ -112,33 +112,41 @@ def inpaint_cloudy_prob(prob, clear_mask, nearest_clear_indices=None):
 
     Parameters
     ----------
-    prob : np.ndarray, float32
-        Water probability map with arbitrary values under cloudy pixels.
+    water_score : np.ndarray, float32
+        Bounded AWEI-derived water score with arbitrary values under cloudy pixels.
     clear_mask : np.ndarray, bool
-        True where the pixel is cloud-free and the probability is reliable.
+        True where the pixel is cloud-free and the water_score is reliable.
 
     Returns
     -------
     np.ndarray, float32
-        Probability map with cloudy pixels filled by nearest clear-pixel value.
+        Water-score map with cloudy pixels filled by nearest clear-pixel value.
     """
-    prob = np.asarray(prob, dtype=np.float32).copy()
+    water_score = np.asarray(water_score, dtype=np.float32).copy()
     clear_mask = np.asarray(clear_mask, dtype=bool)
 
     if clear_mask.all():
-        return prob  # nothing to fill
+        return water_score  # nothing to fill
 
     nearest_idx = nearest_clear_indices
     if nearest_idx is None:
         # EDT: for each pixel, find coordinates of nearest True (clear) pixel
         _, nearest_idx = distance_transform_edt(~clear_mask, return_indices=True)
-    # Copy nearest clear pixel's probability into every cloudy pixel
-    filled = prob[tuple(nearest_idx)]  # shape matches prob
-    prob = np.where(clear_mask, prob, filled)
-    return prob
+    # Copy nearest clear pixel's water_score into every cloudy pixel
+    filled = water_score[tuple(nearest_idx)]  # shape matches water_score
+    water_score = np.where(clear_mask, water_score, filled)
+    return water_score
 
 
-def build_land_mask(b03, b04, nir, swir, clear_mask):
+def build_land_mask(
+    b03,
+    b04,
+    nir,
+    swir,
+    clear_mask,
+    water_index=None,
+    water_index_threshold=0.0,
+):
     """
     Generate a robust land mask using original spectral heuristics.
     """
@@ -152,12 +160,25 @@ def build_land_mask(b03, b04, nir, swir, clear_mask):
     ndwi = (green - nir_ref) / (green + nir_ref + 1e-6)
     green_swir_index = (green - swir_ref) / (green + swir_ref + 1e-6)
 
-    # Combined land heuristics
+    # Combined spectral land heuristics. AWEI is supplied separately because
+    # vegetation/urban reflectance can defeat any single legacy heuristic.
     strong_land = (
         ((ndvi > 0.12) & (nir_ref > 0.16))
         | ((swir_ref > 0.18) & (green_swir_index < 0.02))
         | ((swir_ref > 0.15) & (ndwi < 0.0) & (green_swir_index < 0.05) & (red > 0.08))
     )
+
+    if water_index is not None:
+        water_index = np.asarray(water_index, dtype=np.float32)
+        awei_land = (
+            np.asarray(clear_mask, dtype=bool)
+            & np.isfinite(water_index)
+            & (water_index <= float(water_index_threshold))
+        )
+        awei_land = morphology.binary_opening(awei_land, morphology.disk(1))
+        awei_land = morphology.binary_closing(awei_land, morphology.disk(2))
+        awei_land = morphology.remove_small_objects(awei_land, min_size=128)
+        strong_land |= awei_land
     
     land_mask = clear_mask & strong_land
     

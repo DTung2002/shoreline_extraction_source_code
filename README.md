@@ -37,6 +37,27 @@ data/dem/danang_dem.tif
 
 ## Full Pipeline
 
+The single-case entrypoint accepts `--output-root`. This keeps each run isolated;
+the default remains `data/output` for backward compatibility.
+
+For four cases or more, use the sequential batch runner:
+
+```powershell
+\.\scripts\setup_environment.ps1
+py scripts/run_batch_pipeline.py --manifest docs/paper/other/batch_cases_2026.csv --output-root data/output_batch --resume --continue-on-error
+```
+
+Each case writes its own PNG/JPG, JSON, GeoJSON, GeoTIFF, dashboard and log.
+The batch is successful only when every requested case has the required paper
+artifacts. See `docs/paper/other/batch_run_guide_vi.md` for environment,
+manifest and paper-render instructions.
+
+The same batch can run in Docker:
+
+```powershell
+docker compose run --rm --build shoreline_batch
+```
+
 Run the complete pipeline with:
 
 ```powershell
@@ -117,14 +138,32 @@ The second file is a stable alias added to make host-side opening more reliable.
 
 ## Paper Preparation Package
 
-The repository includes a five-section English manuscript outline, a Vietnamese
-application-upgrade plan, metadata-backed tables, and six English draft
-figures under `docs/paper/`.
+The repository includes an English manuscript outline, a Vietnamese
+application-upgrade plan, metadata-backed tables, and seven case-aware English
+draft figures under `docs/paper/`. The renderer uses the four archived
+`data/output_awei_target_*` runs so the multi-case evidence is carried through
+the study-area, output, fragmentation, tidal, sensitivity, and operational
+figures rather than appearing only in Fig. 7.
 
 Refresh the figures and tables from the latest stored pipeline outputs with:
 
 ```powershell
 .\scripts\paper\render_paper_assets.ps1
+```
+
+Render the current manuscript draft with its figures and Table V as an offline
+HTML preview:
+
+```powershell
+py .\scripts\paper\render_paper_preview.py
+Start-Process .\docs\paper\paper_preview.html
+```
+
+Render the filled four-part IEEE framework draft:
+
+```powershell
+py .\scripts\paper\render_paper_preview.py --source .\docs\paper\paper_4part_draft_en.md --output .\docs\paper\paper_4part_preview.html
+Start-Process .\docs\paper\paper_4part_preview.html
 ```
 
 The renderer does not rerun the remote pipeline. It reads the latest PNG, JSON,
@@ -152,7 +191,8 @@ Use this when you want to validate just the tidal normalization logic without ru
 
 ```text
 Target scene
-  -> water probability
+  -> AWEI_sh water index (B02/B03/B08/B11/B12)
+  -> bounded AWEI score for contour/reconstruction compatibility
   -> shoreline extraction
 Reference scene
   -> shoreline extraction/completion
@@ -176,6 +216,12 @@ Reference scene
 - runs only `src.pipeline.test_tidal_correction`
 - writes tidal test artifacts to `data/output/tidal_test`
 
+`shoreline_batch`
+
+- reads `docs/paper/other/batch_cases_2026.csv`;
+- runs cases sequentially without sharing or deleting another case's outputs;
+- writes isolated results under `data/output_batch/<case_id>` and batch summaries.
+
 ## Output Structure
 
 ```text
@@ -191,4 +237,11 @@ data/output/
 `- tidal_test/
    |- synthetic_tidal_correction.png
    `- tidal_correction_report.json
+data/output_batch/
+|- case_A/
+|- case_B/
+|- case_C/
+|- case_D/
+|- batch_summary.csv
+`- batch_summary.json
 ```

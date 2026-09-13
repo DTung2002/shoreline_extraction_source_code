@@ -14,8 +14,11 @@ from src.evaluation.multi_baseline import (
     compute_multi_baseline_agreement,
 )
 from src.evaluation.transect_metrics import create_perpendicular_transects
-from src.features.indices import compute_ndwi
-from src.model.probability import compute_probability, compute_slope_logit_penalty
+from src.features.indices import compute_awei_sh, compute_ndwi
+from src.model.water_score import (
+    compute_awei_water_score,
+    compute_slope_logit_penalty,
+)
 from src.pipeline.run_water_detection import select_recommended_shoreline
 from src.preprocessing.masking import build_clear_mask, build_scl_clear_mask
 from src.postprocess.tidal_datum_correction import (
@@ -28,9 +31,10 @@ from src.water_detection.orchestrator import (
     _accept_candidate_by_reference_shape,
     _apply_clear_observation_anchor_to_result,
     _apply_final_temporal_gap_bridge,
+    _apply_land_boundary_guard,
     _apply_temporal_reference_guide,
     _bridge_shorelines_with_guide,
-    _build_temporal_probability_candidate,
+    _build_temporal_water_score_candidate,
     _extend_shoreline_endpoints_to_image_boundary,
     _preserve_observed_clear_shorelines,
     _regularize_cloud_backfilled_shorelines,
@@ -42,8 +46,9 @@ from src.water_detection.orchestrator import (
 )
 from src.water_detection.scene_loader import _load_remote_scl_clear_mask
 from src.water_detection.workflows import (
+    _build_land_support_mask,
     _filter_cloud_edge_noise,
-    run_probability_water_detection,
+    run_awei_water_detection,
 )
 
 
@@ -68,13 +73,74 @@ def test_compute_ndwi_uint16_does_not_overflow():
     assert np.isclose(ndwi[0, 1], (1400.0 - 1000.0) / (1400.0 + 1000.0))
 
 
+def test_compute_awei_sh_uses_swir2_and_is_scale_invariant():
+    reflectance = [0.10, 0.20, 0.05, 0.03, 0.02]
+    expected = 0.10 + 2.5 * 0.20 - 1.5 * (0.05 + 0.03) - 0.25 * 0.02
+
+    score_reflectance = compute_awei_sh(*reflectance)
+    score_dn = compute_awei_sh(*[value * 10000.0 for value in reflectance])
+
+    assert np.isclose(score_reflectance, expected)
+    assert np.isclose(score_dn, expected)
+
+
+def test_awei_water_score_has_zero_threshold_at_half():
+    awei = np.array([[-0.1, 0.0, 0.1]], dtype=np.float32)
+    score = compute_awei_water_score(awei, threshold=0.0, scale=12.0)
+
+    assert score[0, 0] < 0.5
+    assert np.isclose(score[0, 1], 0.5)
+    assert score[0, 2] > 0.5
+
+
+def test_awei_land_support_blocks_negative_index_inland_patch():
+    water_score = np.ones((80, 120), dtype=np.float32)
+    awei = np.ones_like(water_score, dtype=np.float32)
+    awei[25:55, 75:105] = -0.2
+
+    land_support = _build_land_support_mask(
+        {
+            "water_score": water_score,
+            "awei_observed": awei,
+            "clear_mask": np.ones_like(water_score, dtype=bool),
+            "nodata_mask": np.zeros_like(water_score, dtype=bool),
+        },
+        water_score,
+        threshold=0.5,
+    )
+
+    assert land_support[40, 90]
+    assert not land_support[10, 10]
+
+
+def test_land_boundary_guard_snaps_inland_vertices_to_supported_boundary():
+    result = {
+        "method": "awei",
+        "shorelines": [
+            np.array([[5.0, 20.0], [6.0, 20.0], [7.0, 20.0]], dtype=np.float32)
+        ],
+        "postprocess": {},
+    }
+    land_mask = np.ones((60, 60), dtype=bool)
+    land_mask[30:, :] = False
+
+    guarded = _apply_land_boundary_guard(
+        result,
+        {"land_mask": land_mask},
+    )
+
+    assert guarded["postprocess"]["land_boundary_guard"]["applied"]
+    assert guarded["postprocess"]["land_boundary_guard"]["snapped_vertices"] == 3
+    assert np.allclose(guarded["shorelines"][0][:, 1], 30.0)
+
+
 def test_extract_shoreline_drops_isolated_water():
-    prob_map = np.zeros((20, 20), dtype=float)
-    prob_map[1:8, 1:8] = 1.0
-    prob_map[12:18, 12:18] = 1.0
+    water_score_map = np.zeros((20, 20), dtype=float)
+    water_score_map[1:8, 1:8] = 1.0
+    water_score_map[12:18, 12:18] = 1.0
 
     contours = extract_shoreline(
-        prob_map,
+        water_score_map,
         level=0.5,
         min_area=1,
         max_segments=10,
@@ -85,13 +151,13 @@ def test_extract_shoreline_drops_isolated_water():
 
 
 def test_extract_shoreline_border_ocean_detected():
-    prob_map = np.zeros((80, 80), dtype=float)
-    prob_map[40:, :] = 1.0
+    water_score_map = np.zeros((80, 80), dtype=float)
+    water_score_map[40:, :] = 1.0
     land_mask = np.zeros((80, 80), dtype=bool)
     land_mask[:40, :] = True
 
     contours = extract_shoreline(
-        prob_map,
+        water_score_map,
         land_mask=land_mask,
         level=0.5,
         min_area=1,
@@ -104,15 +170,15 @@ def test_extract_shoreline_border_ocean_detected():
 
 
 def test_extract_shoreline_never_returns_points_inside_exclusion_mask():
-    prob_map = np.zeros((120, 180), dtype=float)
-    prob_map[60:, :] = 1.0
-    land_mask = np.zeros_like(prob_map, dtype=bool)
+    water_score_map = np.zeros((120, 180), dtype=float)
+    water_score_map[60:, :] = 1.0
+    land_mask = np.zeros_like(water_score_map, dtype=bool)
     land_mask[:60, :] = True
-    exclusion_mask = np.zeros_like(prob_map, dtype=bool)
+    exclusion_mask = np.zeros_like(water_score_map, dtype=bool)
     exclusion_mask[55:66, 80:100] = True
 
     contours = extract_shoreline(
-        prob_map,
+        water_score_map,
         land_mask=land_mask,
         level=0.5,
         min_area=1,
@@ -131,14 +197,14 @@ def test_extract_shoreline_never_returns_points_inside_exclusion_mask():
 
 
 def test_extract_shoreline_drops_interior_ocean_contours_without_land_support():
-    prob_map = np.ones((30, 30), dtype=float)
-    prob_map[:, :10] = 0.0
-    prob_map[10:20, 18:26] = 0.0
+    water_score_map = np.ones((30, 30), dtype=float)
+    water_score_map[:, :10] = 0.0
+    water_score_map[10:20, 18:26] = 0.0
     land_mask = np.zeros((30, 30), dtype=bool)
     land_mask[:, :10] = True
 
     contours = extract_shoreline(
-        prob_map,
+        water_score_map,
         land_mask=land_mask,
         level=0.5,
         min_area=1,
@@ -234,26 +300,26 @@ def test_remote_scl_clear_mask_uses_nearest_resampling(monkeypatch):
     assert np.array_equal(clear, np.array([[True, False], [True, False]], dtype=bool))
 
 
-def test_probability_workflow_returns_metadata():
-    prob = np.zeros((600, 600), dtype=np.float32)
-    prob[300:, :] = 1.0
+def test_water_score_workflow_returns_metadata():
+    water_score = np.zeros((600, 600), dtype=np.float32)
+    water_score[300:, :] = 1.0
     land_mask = np.zeros((600, 600), dtype=bool)
     land_mask[:300, :] = True
 
-    result = run_probability_water_detection(
+    result = run_awei_water_detection(
         {
-            "prob": prob,
+            "water_score": water_score,
             "land_mask": land_mask,
         },
         upsample=1,
     )
 
-    assert result["method"] == "water_probability"
+    assert result["method"] == "awei"
     assert result["display_range"] == (0.0, 1.0)
     assert len(result["shorelines"]) >= 1
 
 
-def test_probability_workflow_does_not_draw_shoreline_inside_cloud_mask():
+def test_water_score_workflow_does_not_draw_shoreline_inside_cloud_mask():
     height, width = 800, 1400
     clear_mask = np.ones((height, width), dtype=bool)
     clear_mask[392:408, 680:720] = False
@@ -261,17 +327,17 @@ def test_probability_workflow_does_not_draw_shoreline_inside_cloud_mask():
     land_mask = np.zeros((height, width), dtype=bool)
     land_mask[:400, :] = True
 
-    prob = np.zeros((height, width), dtype=np.float32)
-    prob[400:, :] = 1.0
+    water_score = np.zeros((height, width), dtype=np.float32)
+    water_score[400:, :] = 1.0
     scene_inputs = {
-        "prob": prob,
-        "prob_observed": prob,
+        "water_score": water_score,
+        "water_score_observed": water_score,
         "clear_mask": clear_mask,
         "nodata_mask": nodata_mask,
         "land_mask": land_mask,
     }
 
-    result = run_probability_water_detection(scene_inputs, upsample=1)
+    result = run_awei_water_detection(scene_inputs, upsample=1)
     assert result["shorelines"]
     assert result["postprocess"]["cloud_exclusion"]["applied"]
     for segment in result["shorelines"]:
@@ -297,7 +363,7 @@ def test_build_multi_baseline_results_produces_independent_baselines():
     nodata_mask = np.zeros((height, width), dtype=bool)
     land_mask = np.zeros((height, width), dtype=bool)
     land_mask[80:, :] = True
-    prob = np.where(np.arange(height)[:, None] < 80, 1.0, 0.0).astype(np.float32)
+    water_score = np.where(np.arange(height)[:, None] < 80, 1.0, 0.0).astype(np.float32)
 
     scene_inputs = {
         "b03": b03,
@@ -305,8 +371,8 @@ def test_build_multi_baseline_results_produces_independent_baselines():
         "swir": swir,
         "ndwi": compute_ndwi(b03, nir, mask=clear_mask),
         "mndwi": (b03 - swir) / (b03 + swir + 1e-6),
-        "prob": prob,
-        "prob_observed": prob.copy(),
+        "water_score": water_score,
+        "water_score_observed": water_score.copy(),
         "clear_mask": clear_mask,
         "nodata_mask": nodata_mask,
         "land_mask": land_mask,
@@ -410,13 +476,13 @@ def test_cloud_edge_noise_filter_drops_short_segments_next_to_clouds():
     assert np.array_equal(filtered[0], open_coast)
 
 
-def test_method_suite_reconstructs_probability_only(monkeypatch):
+def test_method_suite_reconstructs_water_score_only(monkeypatch):
     monkeypatch.setattr(
-        "src.water_detection.orchestrator.run_probability_water_detection",
+        "src.water_detection.orchestrator.run_awei_water_detection",
         lambda scene_inputs, upsample=1: {
-            "method": "water_probability",
+            "method": "awei",
             "shorelines": [],
-            "display_field": scene_inputs["prob"],
+            "display_field": scene_inputs["water_score"],
         },
     )
     monkeypatch.setattr(
@@ -424,7 +490,7 @@ def test_method_suite_reconstructs_probability_only(monkeypatch):
         lambda **kwargs: {
             "method": kwargs["method_name"],
             "shorelines": [],
-            "display_field": kwargs["scene_inputs"]["prob"],
+            "display_field": kwargs["scene_inputs"]["water_score"],
         },
     )
     monkeypatch.setattr(
@@ -441,7 +507,7 @@ def test_method_suite_reconstructs_probability_only(monkeypatch):
     )
 
     scene_inputs = {
-        "prob": np.zeros((8, 8), dtype=np.float32),
+        "water_score": np.zeros((8, 8), dtype=np.float32),
         "clear_mask": np.zeros((8, 8), dtype=bool),
         "profile": {"width": 8, "height": 8},
     }
@@ -454,12 +520,12 @@ def test_method_suite_reconstructs_probability_only(monkeypatch):
     )
 
     assert set(results) == {
-        "water_probability",
-        "water_probability_reconstructed",
+        "awei",
+        "awei_reconstructed",
     }
 
 
-def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
+def test_run_method_suite_refines_temporal_water_score_candidate(monkeypatch):
     baseline = np.column_stack(
         [
             np.linspace(5.0, 75.0, 700, dtype=np.float32),
@@ -467,19 +533,19 @@ def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
         ]
     )
 
-    def fake_probability(scene_inputs, upsample=1):
+    def fake_water_score(scene_inputs, upsample=1):
         return {
-            "method": "water_probability",
+            "method": "awei",
             "shorelines": [baseline],
-            "display_field": scene_inputs["prob"],
-            "display_label": "Water Probability Map",
+            "display_field": scene_inputs["water_score"],
+            "display_label": "AWEI Water Score Map",
             "display_range": (0.0, 1.0),
-            "title": "Water Probability Workflow",
+            "title": "AWEI Water-Index Workflow",
             "postprocess": {},
         }
 
     def fake_temporal_guide(results, scene_inputs, reference_result=None, **kwargs):
-        target_method = kwargs.get("target_method") or "water_probability"
+        target_method = kwargs.get("target_method") or "awei"
         updated = dict(results[target_method])
         postprocess = dict(updated.get("postprocess") or {})
         metadata_key = kwargs.get("metadata_key", "temporal_reference_guide")
@@ -502,8 +568,8 @@ def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
         }
 
     monkeypatch.setattr(
-        "src.water_detection.orchestrator.run_probability_water_detection",
-        fake_probability,
+        "src.water_detection.orchestrator.run_awei_water_detection",
+        fake_water_score,
     )
     monkeypatch.setattr(
         "src.water_detection.orchestrator._apply_temporal_reference_guide",
@@ -531,14 +597,14 @@ def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
     )
 
     scene_inputs = {
-        "prob": np.zeros((80, 80), dtype=np.float32),
+        "water_score": np.zeros((80, 80), dtype=np.float32),
         "clear_mask": np.ones((80, 80), dtype=bool),
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [baseline.copy()],
     }
 
@@ -550,7 +616,7 @@ def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
         shoreline_refinement_config={"enabled": True},
     )
 
-    temporal = results["water_probability_temporal"]
+    temporal = results["awei_temporal"]
     refinement = temporal["postprocess"]["shoreline_refinement"]
     assert refinement["applied"]
     assert temporal["postprocess"]["final_output_segments"] == 1
@@ -559,30 +625,30 @@ def test_run_method_suite_refines_temporal_probability_candidate(monkeypatch):
 def test_run_method_suite_uses_classic_reconstruction_by_default(monkeypatch):
     baseline = np.array([[5.0, 20.0], [75.0, 20.0]], dtype=np.float32)
     temporal = {
-        "method": "water_probability_temporal",
+        "method": "awei_temporal",
         "shorelines": [baseline + np.array([0.0, 1.0], dtype=np.float32)],
         "display_field": np.zeros((80, 80), dtype=np.float32),
-        "display_label": "Temporal-guided Water Probability Map",
+        "display_label": "Temporal-guided AWEI Water Score Map",
         "display_range": (0.0, 1.0),
-        "title": "Water Probability Workflow + Temporal reference morphology",
+        "title": "AWEI Water-Index Workflow + Temporal reference morphology",
         "postprocess": {"temporal_reference_guide": {"applied": True}},
     }
     called = {"classic": False}
 
     monkeypatch.setattr(
-        "src.water_detection.orchestrator.run_probability_water_detection",
+        "src.water_detection.orchestrator.run_awei_water_detection",
         lambda scene_inputs, upsample=1: {
-            "method": "water_probability",
+            "method": "awei",
             "shorelines": [baseline],
-            "display_field": scene_inputs["prob"],
-            "display_label": "Water Probability Map",
+            "display_field": scene_inputs["water_score"],
+            "display_label": "AWEI Water Score Map",
             "display_range": (0.0, 1.0),
-            "title": "Water Probability Workflow",
+            "title": "AWEI Water-Index Workflow",
             "postprocess": {},
         },
     )
     monkeypatch.setattr(
-        "src.water_detection.orchestrator._build_temporal_probability_candidate",
+        "src.water_detection.orchestrator._build_temporal_water_score_candidate",
         lambda *args, **kwargs: temporal,
     )
     monkeypatch.setattr(
@@ -601,7 +667,7 @@ def test_run_method_suite_uses_classic_reconstruction_by_default(monkeypatch):
     def fake_reconstruction(**kwargs):
         called["classic"] = True
         return {
-            "method": "water_probability_reconstructed",
+            "method": "awei_reconstructed",
             "shorelines": [baseline + np.array([0.0, 2.0], dtype=np.float32)],
             "display_field": kwargs["source_field"],
             "display_label": kwargs["display_label"],
@@ -619,7 +685,7 @@ def test_run_method_suite_uses_classic_reconstruction_by_default(monkeypatch):
     )
 
     scene_inputs = {
-        "prob": np.zeros((80, 80), dtype=np.float32),
+        "water_score": np.zeros((80, 80), dtype=np.float32),
         "clear_mask": np.zeros((80, 80), dtype=bool),
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
@@ -634,12 +700,10 @@ def test_run_method_suite_uses_classic_reconstruction_by_default(monkeypatch):
     )
 
     assert called["classic"]
-    assert results["water_probability_reconstructed"]["reconstruction_mode"] == "classic_cloud_reconstruction"
+    assert results["awei_reconstructed"]["reconstruction_mode"] == "classic_cloud_reconstruction"
 
 
 def test_slope_penalty_only_hits_steep_high_terrain():
-    ndwi = np.full((2, 2), 0.3, dtype=np.float32)
-    mndwi = np.full((2, 2), 0.2, dtype=np.float32)
     slope_deg = np.array([[30.0, 30.0], [10.0, 25.0]], dtype=np.float32)
     elevation = np.array([[15.0, 2.0], [15.0, 15.0]], dtype=np.float32)
 
@@ -652,38 +716,10 @@ def test_slope_penalty_only_hits_steep_high_terrain():
         max_penalty=4.0,
         slope_in_degrees=True,
     )
-    prob_with_penalty = compute_probability(
-        ndwi,
-        mndwi,
-        slope=slope_deg,
-        elevation=elevation,
-        slope_penalty_weight=0.5,
-        slope_threshold_deg=18.0,
-        elevation_threshold_m=8.0,
-        max_slope_penalty=4.0,
-        slope_in_degrees=True,
-    )
-    prob_without_penalty = compute_probability(ndwi, mndwi)
-
     assert penalty[0, 0] > 0.0
     assert penalty[0, 1] == 0.0
     assert penalty[1, 0] == 0.0
     assert penalty[1, 1] > 0.0
-    assert prob_with_penalty[0, 0] < prob_without_penalty[0, 0]
-    assert np.isclose(prob_with_penalty[0, 1], prob_without_penalty[0, 1])
-
-
-def test_compute_probability_uses_mndwi_as_primary_core():
-    ndwi_low = np.full((2, 2), -0.4, dtype=np.float32)
-    ndwi_high = np.full((2, 2), 0.8, dtype=np.float32)
-    mndwi = np.full((2, 2), 0.2, dtype=np.float32)
-
-    prob_low_ndwi = compute_probability(ndwi_low, mndwi)
-    prob_high_ndwi = compute_probability(ndwi_high, mndwi)
-    prob_fallback = compute_probability(ndwi_low, None)
-
-    assert np.allclose(prob_low_ndwi, prob_high_ndwi)
-    assert np.all(prob_low_ndwi > prob_fallback)
 
 
 def test_tidal_datum_correction_moves_high_tide_shoreline_seaward():
@@ -974,17 +1010,17 @@ def test_final_temporal_gap_bridge_uses_cloud_influence_buffer():
         "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
     }
     result = {
-        "method": "water_probability_temporal",
+        "method": "awei_temporal",
         "shorelines": shorelines,
         "display_field": np.zeros((120, 120), dtype=np.float32),
         "postprocess": {},
     }
     scene_inputs = {
         "clear_mask": ~cloud_mask,
-        "prob": np.zeros((120, 120), dtype=np.float32),
+        "water_score": np.zeros((120, 120), dtype=np.float32),
         "profile": profile,
     }
-    reference_result = {"method": "water_probability", "shorelines": guide}
+    reference_result = {"method": "awei", "shorelines": guide}
 
     bridged = _apply_final_temporal_gap_bridge(
         result,
@@ -1012,17 +1048,17 @@ def test_final_temporal_gap_bridge_uses_tide_normalized_guide(monkeypatch):
         "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
     }
     result = {
-        "method": "water_probability_temporal",
+        "method": "awei_temporal",
         "shorelines": shorelines,
         "display_field": np.zeros((120, 120), dtype=np.float32),
         "postprocess": {},
     }
     scene_inputs = {
         "clear_mask": ~cloud_mask,
-        "prob": np.zeros((120, 120), dtype=np.float32),
+        "water_score": np.zeros((120, 120), dtype=np.float32),
         "profile": profile,
     }
-    reference_result = {"method": "water_probability", "shorelines": raw_guide}
+    reference_result = {"method": "awei", "shorelines": raw_guide}
 
     def fake_normalize(reference_result, scene_inputs, reference_metadata, datum_correction_config=None):
         return (
@@ -1049,7 +1085,7 @@ def test_final_temporal_gap_bridge_uses_tide_normalized_guide(monkeypatch):
     assert len(bridged["shorelines"]) == 1
 
 
-def test_temporal_probability_candidate_bridges_short_connector_before_pruning(monkeypatch):
+def test_temporal_water_score_candidate_bridges_short_connector_before_pruning(monkeypatch):
     left = np.column_stack(
         [np.linspace(10.0, 100.0, 720), np.full(720, 50.0)]
     ).astype(np.float32)
@@ -1071,17 +1107,17 @@ def test_temporal_probability_candidate_bridges_short_connector_before_pruning(m
     }
     scene_inputs = {
         "clear_mask": ~cloud_mask,
-        "prob": np.zeros((120, 1200), dtype=np.float32),
+        "water_score": np.zeros((120, 1200), dtype=np.float32),
         "profile": profile,
         "datum_correction_config": {"reference_tide_normalization_enabled": False},
     }
-    probability_result = {
-        "method": "water_probability",
+    water_score_result = {
+        "method": "awei",
         "shorelines": [left, right],
         "display_field": np.zeros((120, 1200), dtype=np.float32),
         "postprocess": {},
     }
-    reference_result = {"method": "water_probability", "shorelines": guide}
+    reference_result = {"method": "awei", "shorelines": guide}
 
     def fake_apply_temporal_reference_guide(
         results,
@@ -1089,7 +1125,7 @@ def test_temporal_probability_candidate_bridges_short_connector_before_pruning(m
         reference_result,
         **kwargs,
     ):
-        guided = dict(results["water_probability"])
+        guided = dict(results["awei"])
         guided["shorelines"] = [left, connector, right]
         guided["postprocess"] = {
             "temporal_reference_guide": {
@@ -1097,16 +1133,16 @@ def test_temporal_probability_candidate_bridges_short_connector_before_pruning(m
                 "supplement_segments": 1,
             }
         }
-        return {"water_probability": guided}
+        return {"awei": guided}
 
     monkeypatch.setattr(
         "src.water_detection.orchestrator._apply_temporal_reference_guide",
         fake_apply_temporal_reference_guide,
     )
 
-    temporal = _build_temporal_probability_candidate(
+    temporal = _build_temporal_water_score_candidate(
         scene_inputs,
-        probability_result,
+        water_score_result,
         reference_result,
     )
 
@@ -1187,7 +1223,7 @@ def test_cloud_reference_detour_regularization_replaces_reference_supported_deto
         ]
     )
     reference = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [np.array([[40.0, 50.0], [80.0, 50.0], [120.0, 50.0]], dtype=np.float32)],
     }
     clear_mask = np.ones((120, 180), dtype=bool)
@@ -1217,7 +1253,7 @@ def test_cloud_reference_detour_regularization_keeps_unclouded_detour():
         dtype=np.float32,
     )
     reference = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [np.array([[40.0, 50.0], [80.0, 50.0], [120.0, 50.0]], dtype=np.float32)],
     }
     result = {"shorelines": [shoreline], "postprocess": {}}
@@ -1260,8 +1296,8 @@ def test_guided_bridge_rejects_long_guide_path():
 
 def test_temporal_reference_guide_bridges_reconstructed_cloud_gap():
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [
                 np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32),
                 np.array([[280.0, 50.0], [300.0, 50.0]], dtype=np.float32),
@@ -1279,7 +1315,7 @@ def test_temporal_reference_guide_bridges_reconstructed_cloud_gap():
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array([[30.0, 50.0], [155.0, 80.0], [280.0, 50.0]], dtype=np.float32)
         ],
@@ -1295,7 +1331,7 @@ def test_temporal_reference_guide_bridges_reconstructed_cloud_gap():
         min_cloud_bridge_ratio=0.5,
     )
 
-    reconstructed = guided["water_probability_reconstructed"]
+    reconstructed = guided["awei_reconstructed"]
     metadata = reconstructed["postprocess"]["temporal_reference_guide"]
     assert metadata["applied"]
     assert metadata["bridge"]["merged_pairs"] == 1
@@ -1307,8 +1343,8 @@ def test_temporal_reference_guide_does_not_supplement_clear_missing_segment_by_d
     display_field = np.zeros((120, 240), dtype=np.float32)
     display_field[51:, :] = 1.0
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "display_field": display_field,
             "postprocess": {},
@@ -1316,13 +1352,13 @@ def test_temporal_reference_guide_does_not_supplement_clear_missing_segment_by_d
     }
     scene_inputs = {
         "clear_mask": np.ones_like(display_field, dtype=bool),
-        "prob": display_field,
+        "water_score": display_field,
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
@@ -1339,17 +1375,17 @@ def test_temporal_reference_guide_does_not_supplement_clear_missing_segment_by_d
         missing_distance_px=25.0,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert not metadata["applied"]
     assert metadata["supplement_segments"] == 0
     assert metadata["clear_transition_supplement_segments"] == 0
-    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+    assert len(guided["awei_reconstructed"]["shorelines"]) == 1
 
 
 def test_temporal_reference_guide_supplements_cloud_missing_segment():
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "display_field": np.zeros((120, 240), dtype=np.float32),
             "postprocess": {},
@@ -1359,13 +1395,13 @@ def test_temporal_reference_guide_supplements_cloud_missing_segment():
     cloud_mask[45:56, 110:161] = True
     scene_inputs = {
         "clear_mask": ~cloud_mask,
-        "prob": np.zeros((120, 240), dtype=np.float32),
+        "water_score": np.zeros((120, 240), dtype=np.float32),
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
@@ -1382,20 +1418,20 @@ def test_temporal_reference_guide_supplements_cloud_missing_segment():
         missing_distance_px=25.0,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert metadata["applied"]
     assert metadata["supplement_segments"] == 1
     assert metadata["cloud_supplement_segments"] == 1
     assert metadata["clear_transition_supplement_segments"] == 0
-    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 2
+    assert len(guided["awei_reconstructed"]["shorelines"]) == 2
 
 
 def test_temporal_reference_guide_clear_supplement_uses_openness_filter():
     display_field = np.zeros((120, 240), dtype=np.float32)
     display_field[:, 118:123] = 1.0
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "display_field": display_field,
             "postprocess": {},
@@ -1403,13 +1439,13 @@ def test_temporal_reference_guide_clear_supplement_uses_openness_filter():
     }
     scene_inputs = {
         "clear_mask": np.ones_like(display_field, dtype=bool),
-        "prob": display_field,
+        "water_score": display_field,
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[118.0, 30.0], [118.0, 50.0], [118.0, 70.0], [118.0, 90.0]],
@@ -1429,19 +1465,19 @@ def test_temporal_reference_guide_clear_supplement_uses_openness_filter():
         clear_supplement_min_mean_water_fraction=0.28,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert not metadata["applied"]
     assert metadata["supplement_segments"] == 0
     assert metadata["dropped_low_openness_clear_supplement_segments"] == 1
-    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+    assert len(guided["awei_reconstructed"]["shorelines"]) == 1
 
 
 def test_temporal_reference_guide_clear_supplement_is_not_column_limited():
     display_field = np.zeros((120, 320), dtype=np.float32)
     display_field[51:, :] = 1.0
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "display_field": display_field,
             "postprocess": {},
@@ -1449,13 +1485,13 @@ def test_temporal_reference_guide_clear_supplement_is_not_column_limited():
     }
     scene_inputs = {
         "clear_mask": np.ones_like(display_field, dtype=bool),
-        "prob": display_field,
+        "water_score": display_field,
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[240.0, 50.0], [250.0, 50.0], [260.0, 50.0], [270.0, 50.0]],
@@ -1476,11 +1512,11 @@ def test_temporal_reference_guide_clear_supplement_is_not_column_limited():
         clear_supplement_min_mean_water_fraction=0.28,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert metadata["applied"]
     assert metadata["supplement_segments"] == 1
     assert metadata["clear_transition_supplement_segments"] == 1
-    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 2
+    assert len(guided["awei_reconstructed"]["shorelines"]) == 2
 
 
 def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfill():
@@ -1490,8 +1526,8 @@ def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfil
     for row in range(dem.shape[0]):
         dem[row, :] = (row - 50) * 0.1
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "display_field": display_field,
             "postprocess": {},
@@ -1499,14 +1535,14 @@ def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfil
     }
     scene_inputs = {
         "clear_mask": np.ones_like(display_field, dtype=bool),
-        "prob": display_field,
+        "water_score": display_field,
         "dem_data": dem,
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[120.0, 50.0], [130.0, 50.0], [140.0, 50.0], [150.0, 50.0]],
@@ -1532,7 +1568,7 @@ def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfil
         max_reference_tide_delta_m=0.5,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert metadata["applied"]
     assert metadata["allow_clear_supplement"]
     assert metadata["tidal_dynamics"]["compatible"]
@@ -1543,8 +1579,8 @@ def test_temporal_reference_guide_normalizes_reference_before_large_tide_backfil
 
 def test_temporal_reference_guide_bridges_after_cloud_supplement():
     results = {
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [30.0, 50.0]], dtype=np.float32)],
             "display_field": np.zeros((120, 180), dtype=np.float32),
             "postprocess": {},
@@ -1554,13 +1590,13 @@ def test_temporal_reference_guide_bridges_after_cloud_supplement():
     cloud_mask[45:56, 34:91] = True
     scene_inputs = {
         "clear_mask": ~cloud_mask,
-        "prob": np.zeros((120, 180), dtype=np.float32),
+        "water_score": np.zeros((120, 180), dtype=np.float32),
         "profile": {
             "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
         },
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.array(
                 [[30.0, 50.0], [40.0, 50.0], [60.0, 50.0], [90.0, 50.0]],
@@ -1581,18 +1617,18 @@ def test_temporal_reference_guide_bridges_after_cloud_supplement():
         post_supplement_min_cloud_ratio=0.05,
     )
 
-    metadata = guided["water_probability_reconstructed"]["postprocess"]["temporal_reference_guide"]
+    metadata = guided["awei_reconstructed"]["postprocess"]["temporal_reference_guide"]
     assert metadata["post_supplement_bridge"]["applied"]
     assert metadata["post_supplement_bridge"]["merged_pairs"] == 1
-    assert len(guided["water_probability_reconstructed"]["shorelines"]) == 1
+    assert len(guided["awei_reconstructed"]["shorelines"]) == 1
 
 
 def test_preserve_observed_clear_shoreline_adds_missing_baseline_segment():
     display_field = np.zeros((120, 240), dtype=np.float32)
     display_field[:, 90:] = 1.0
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [
                 np.array(
                     [[90.0, 30.0], [90.0, 50.0], [90.0, 70.0], [90.0, 90.0]],
@@ -1602,8 +1638,8 @@ def test_preserve_observed_clear_shoreline_adds_missing_baseline_segment():
             "display_field": display_field,
             "postprocess": {},
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "postprocess": {},
             "title": "Reconstructed",
@@ -1622,7 +1658,7 @@ def test_preserve_observed_clear_shoreline_adds_missing_baseline_segment():
         min_mean_water_fraction=0.28,
     )
 
-    reconstructed = preserved["water_probability_reconstructed"]
+    reconstructed = preserved["awei_reconstructed"]
     metadata = reconstructed["postprocess"]["observed_clear_preservation"]
     assert metadata["applied"]
     assert metadata["preserved_segments"] == 1
@@ -1632,14 +1668,14 @@ def test_preserve_observed_clear_shoreline_adds_missing_baseline_segment():
 def test_preserve_observed_clear_shoreline_skips_near_duplicate_segment():
     baseline_segment = np.array([[10.0, 50.0], [20.0, 50.0], [30.0, 50.0]], dtype=np.float32)
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [baseline_segment],
             "display_field": np.ones((120, 240), dtype=np.float32),
             "postprocess": {},
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [baseline_segment.copy()],
             "postprocess": {},
             "title": "Reconstructed",
@@ -1656,7 +1692,7 @@ def test_preserve_observed_clear_shoreline_skips_near_duplicate_segment():
         missing_distance_px=25.0,
     )
 
-    reconstructed = preserved["water_probability_reconstructed"]
+    reconstructed = preserved["awei_reconstructed"]
     metadata = reconstructed["postprocess"]["observed_clear_preservation"]
     assert not metadata["applied"]
     assert metadata["preserved_segments"] == 0
@@ -1667,8 +1703,8 @@ def test_preserve_observed_clear_shoreline_drops_narrow_inland_water_segment():
     display_field = np.zeros((120, 240), dtype=np.float32)
     display_field[:, 118:123] = 1.0
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [
                 np.array(
                     [[118.0, 30.0], [118.0, 50.0], [118.0, 70.0], [118.0, 90.0]],
@@ -1678,8 +1714,8 @@ def test_preserve_observed_clear_shoreline_drops_narrow_inland_water_segment():
             "display_field": display_field,
             "postprocess": {},
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[10.0, 50.0], [20.0, 50.0]], dtype=np.float32)],
             "postprocess": {},
             "title": "Reconstructed",
@@ -1698,7 +1734,7 @@ def test_preserve_observed_clear_shoreline_drops_narrow_inland_water_segment():
         min_mean_water_fraction=0.28,
     )
 
-    reconstructed = preserved["water_probability_reconstructed"]
+    reconstructed = preserved["awei_reconstructed"]
     metadata = reconstructed["postprocess"]["observed_clear_preservation"]
     assert not metadata["applied"]
     assert metadata["preserved_segments"] == 0
@@ -1711,7 +1747,7 @@ def test_regularize_high_elevation_temporal_shoreline_snaps_to_coastal_dem_suppo
     dem[20, 20] = 80.0
     shoreline = [np.array([[18.0, 20.0], [20.0, 20.0], [22.0, 20.0]], dtype=np.float32)]
     result = {
-        "method": "water_probability_temporal",
+        "method": "awei_temporal",
         "shorelines": shoreline,
         "postprocess": {},
     }
@@ -1734,16 +1770,16 @@ def test_regularize_high_elevation_temporal_shoreline_snaps_to_coastal_dem_suppo
     assert np.all(dem[rows, cols] <= 25.0)
 
 
-def test_select_recommended_shoreline_uses_canonical_probability_without_temporal():
+def test_select_recommended_shoreline_uses_canonical_water_score_without_temporal():
     baseline_shoreline = [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)]
 
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": baseline_shoreline,
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": baseline_shoreline,
             "reconstruction": {"high_uncertainty": True},
             "reconstruction_applied": False,
@@ -1753,22 +1789,22 @@ def test_select_recommended_shoreline_uses_canonical_probability_without_tempora
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability"
-    assert selection["selection_reason"] == "Selected water_probability as the canonical shoreline output."
+    assert selection["selected_method"] == "awei"
+    assert selection["selection_reason"] == "Selected awei as the canonical shoreline output."
     assert (
-        selection["candidate_methods"]["water_probability_reconstructed"]["duplicate_of"]
+        selection["candidate_methods"]["awei_reconstructed"]["duplicate_of"]
         is None
     )
 
 
 def test_select_recommended_shoreline_does_not_promote_reconstruction_output():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "reconstruction": {"high_uncertainty": False},
             "reconstruction_applied": True,
@@ -1778,19 +1814,19 @@ def test_select_recommended_shoreline_does_not_promote_reconstruction_output():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability"
-    assert selection["candidate_methods"]["water_probability"]["selected"] is True
-    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
+    assert selection["selected_method"] == "awei"
+    assert selection["candidate_methods"]["awei"]["selected"] is True
+    assert selection["candidate_methods"]["awei_reconstructed"]["selected"] is False
 
 
-def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
+def test_select_recommended_shoreline_prefers_temporal_water_score_candidate():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_temporal": {
-            "method": "water_probability_temporal",
+        "awei_temporal": {
+            "method": "awei_temporal",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "postprocess": {
                 "temporal_reference_guide": {
@@ -1799,8 +1835,8 @@ def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
                 }
             },
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[0.0, 2.0], [10.0, 12.0]], dtype=np.float32)],
             "reconstruction": {"high_uncertainty": True},
             "reconstruction_applied": True,
@@ -1810,18 +1846,18 @@ def test_select_recommended_shoreline_prefers_temporal_probability_candidate():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_temporal"
+    assert selection["selected_method"] == "awei_temporal"
     assert "temporal reference guide" in selection["selection_reason"]
 
 
 def test_select_recommended_shoreline_prefers_temporal_over_reconstruction():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_temporal": {
-            "method": "water_probability_temporal",
+        "awei_temporal": {
+            "method": "awei_temporal",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "postprocess": {
                 "temporal_reference_guide": {
@@ -1830,8 +1866,8 @@ def test_select_recommended_shoreline_prefers_temporal_over_reconstruction():
                 }
             },
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[0.0, 2.0], [10.0, 12.0]], dtype=np.float32)],
             "reconstruction": {"high_uncertainty": False},
             "reconstruction_applied": True,
@@ -1841,18 +1877,18 @@ def test_select_recommended_shoreline_prefers_temporal_over_reconstruction():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_temporal"
+    assert selection["selected_method"] == "awei_temporal"
     assert "tide-normalized temporal reference guide" in selection["selection_reason"]
 
 
 def test_select_recommended_shoreline_accepts_temporal_cloud_bridge():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_temporal": {
-            "method": "water_probability_temporal",
+        "awei_temporal": {
+            "method": "awei_temporal",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "postprocess": {
                 "temporal_reference_guide": {
@@ -1870,18 +1906,18 @@ def test_select_recommended_shoreline_accepts_temporal_cloud_bridge():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
+    assert selection["selected_method"] == "awei_temporal"
+    assert selection["candidate_methods"]["awei_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_accepts_cloud_filled_temporal():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_temporal": {
-            "method": "water_probability_temporal",
+        "awei_temporal": {
+            "method": "awei_temporal",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "postprocess": {
                 "temporal_reference_guide": {
@@ -1896,18 +1932,18 @@ def test_select_recommended_shoreline_accepts_cloud_filled_temporal():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
+    assert selection["selected_method"] == "awei_temporal"
+    assert selection["candidate_methods"]["awei_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_accepts_cleaned_cloud_temporal():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_temporal": {
-            "method": "water_probability_temporal",
+        "awei_temporal": {
+            "method": "awei_temporal",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "postprocess": {
                 "temporal_reference_guide": {
@@ -1932,18 +1968,18 @@ def test_select_recommended_shoreline_accepts_cleaned_cloud_temporal():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability_temporal"
-    assert selection["candidate_methods"]["water_probability_temporal"]["selected"] is True
+    assert selection["selected_method"] == "awei_temporal"
+    assert selection["candidate_methods"]["awei_temporal"]["selected"] is True
 
 
 def test_select_recommended_shoreline_rejects_high_uncertainty_reconstruction():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "reconstruction": {"high_uncertainty": True},
             "reconstruction_applied": True,
@@ -1953,8 +1989,8 @@ def test_select_recommended_shoreline_rejects_high_uncertainty_reconstruction():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability"
-    assert selection["selection_reason"] == "Selected water_probability as the canonical shoreline output."
+    assert selection["selected_method"] == "awei"
+    assert selection["selection_reason"] == "Selected awei as the canonical shoreline output."
 
 
 def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
@@ -1968,12 +2004,12 @@ def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
     ]
 
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": baseline,
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": fragmented,
             "reconstruction": {"high_uncertainty": True},
             "reconstruction_applied": True,
@@ -1989,21 +2025,21 @@ def test_select_recommended_shoreline_rejects_fragmented_reconstruction():
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability"
-    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
+    assert selection["selected_method"] == "awei"
+    assert selection["candidate_methods"]["awei_reconstructed"]["selected"] is False
 
 
 def test_select_recommended_shoreline_uses_temporal_reference_output_for_fragmentation():
     results = {
-        "water_probability": {
-            "method": "water_probability",
+        "awei": {
+            "method": "awei",
             "shorelines": [
                 np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32),
                 np.array([[20.0, 20.0], [30.0, 30.0]], dtype=np.float32),
             ],
         },
-        "water_probability_reconstructed": {
-            "method": "water_probability_reconstructed",
+        "awei_reconstructed": {
+            "method": "awei_reconstructed",
             "shorelines": [np.array([[0.0, 1.0], [10.0, 11.0]], dtype=np.float32)],
             "reconstruction": {"high_uncertainty": True},
             "reconstruction_applied": True,
@@ -2023,8 +2059,8 @@ def test_select_recommended_shoreline_uses_temporal_reference_output_for_fragmen
 
     selection = select_recommended_shoreline(results)
 
-    assert selection["selected_method"] == "water_probability"
-    assert selection["candidate_methods"]["water_probability_reconstructed"]["selected"] is False
+    assert selection["selected_method"] == "awei"
+    assert selection["candidate_methods"]["awei_reconstructed"]["selected"] is False
 
 
 def test_save_method_artifacts_summarizes_large_metadata_arrays(tmp_path, monkeypatch):
@@ -2043,10 +2079,10 @@ def test_save_method_artifacts_summarizes_large_metadata_arrays(tmp_path, monkey
     }
     gap_mask = np.ones((64, 64), dtype=bool)
     result = {
-        "method": "water_probability_reconstructed",
+        "method": "awei_reconstructed",
         "shorelines": [np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32)],
         "display_field": np.zeros((8, 8), dtype=np.float32),
-        "display_label": "Reconstructed Water Probability Map",
+        "display_label": "Reconstructed AWEI Water Score Map",
         "display_range": (0.0, 1.0),
         "title": "Test",
         "reconstruction": {"confidence": 0.63, "high_uncertainty": True},
@@ -2074,9 +2110,9 @@ def test_save_method_artifacts_summarizes_large_metadata_arrays(tmp_path, monkey
     assert metadata["reconstruction_gap_info"]["gap_sizes"] == [16, 32]
 
 
-def test_run_probability_water_detection_can_keep_masked_vertices():
+def test_run_awei_water_detection_can_keep_masked_vertices():
     scene_inputs = {
-        "prob": np.array(
+        "water_score": np.array(
             [
                 [0.1, 0.2, 0.8, 0.9],
                 [0.1, 0.2, 0.8, 0.9],
@@ -2085,7 +2121,7 @@ def test_run_probability_water_detection_can_keep_masked_vertices():
             ],
             dtype=np.float32,
         ),
-        "prob_observed": np.array(
+        "water_score_observed": np.array(
             [
                 [0.1, 0.2, 0.8, 0.9],
                 [0.1, 0.2, 0.8, 0.9],
@@ -2107,8 +2143,8 @@ def test_run_probability_water_detection_can_keep_masked_vertices():
         "land_mask": np.zeros((4, 4), dtype=bool),
     }
 
-    observed = run_probability_water_detection(scene_inputs, exclude_masked_vertices=True)
-    reference_like = run_probability_water_detection(scene_inputs, exclude_masked_vertices=False)
+    observed = run_awei_water_detection(scene_inputs, exclude_masked_vertices=True)
+    reference_like = run_awei_water_detection(scene_inputs, exclude_masked_vertices=False)
 
     observed_meta = observed["postprocess"]["cloud_exclusion"]
     reference_meta = reference_like["postprocess"]["cloud_exclusion"]
@@ -2138,7 +2174,7 @@ def test_regularize_cloud_reference_detours_allows_moderate_endpoint_offset():
         "postprocess": {},
     }
     reference_result = {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": [
             np.column_stack([xs, np.full(xs.shape, 9.0, dtype=np.float32)]).astype(np.float32)
         ],
@@ -2189,7 +2225,7 @@ def test_regularize_cloud_reference_detours_removes_short_cloud_spike():
     corrected = _regularize_cloud_reference_detours(
         {"shorelines": [shoreline], "postprocess": {}},
         scene_inputs,
-        {"method": "water_probability", "shorelines": [reference]},
+        {"method": "awei", "shorelines": [reference]},
     )
 
     metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
@@ -2225,7 +2261,7 @@ def test_regularize_cloud_reference_detours_removes_single_apex_cloud_spike():
     corrected = _regularize_cloud_reference_detours(
         {"shorelines": [shoreline], "postprocess": {}},
         scene_inputs,
-        {"method": "water_probability", "shorelines": [reference]},
+        {"method": "awei", "shorelines": [reference]},
     )
 
     metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
@@ -2263,7 +2299,7 @@ def test_regularize_cloud_reference_detours_accepts_short_spike_when_reference_p
     corrected = _regularize_cloud_reference_detours(
         {"shorelines": [shoreline], "postprocess": {}},
         scene_inputs,
-        {"method": "water_probability", "shorelines": [reference]},
+        {"method": "awei", "shorelines": [reference]},
     )
 
     metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
@@ -2351,7 +2387,7 @@ def test_regularize_cloud_reference_detours_completes_short_boundary_tail():
     corrected = _regularize_cloud_reference_detours(
         {"shorelines": [shoreline], "postprocess": {}},
         scene_inputs,
-        {"method": "water_probability", "shorelines": [reference]},
+        {"method": "awei", "shorelines": [reference]},
     )
 
     metadata = corrected["postprocess"]["cloud_reference_detour_regularization"]
@@ -2487,8 +2523,8 @@ def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
     (tmp_path / "jpg").mkdir()
 
     legacy_geojson = tmp_path / "geojson" / "postprocessed_shoreline.geojson"
-    reference_png = tmp_path / "png" / "reference_water_probability_shoreline_map.png"
-    reference_json = tmp_path / "json" / "reference_water_probability_metadata.json"
+    reference_png = tmp_path / "png" / "reference_awei_shoreline_map.png"
+    reference_json = tmp_path / "json" / "reference_awei_metadata.json"
     selection_json = tmp_path / "json" / "postprocessing_selection.json"
     keep_png = tmp_path / "png" / "postprocessed_shoreline_map.png"
 
@@ -2503,8 +2539,8 @@ def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
 
     assert "postprocessed_shoreline.geojson" in removed_names
     assert "postprocessed_shoreline_map.png" in removed_names
-    assert "reference_water_probability_shoreline_map.png" in removed_names
-    assert "reference_water_probability_metadata.json" in removed_names
+    assert "reference_awei_shoreline_map.png" in removed_names
+    assert "reference_awei_metadata.json" in removed_names
     assert "postprocessing_selection.json" in removed_names
     assert not (tmp_path / "geojson").exists()
     assert not keep_png.exists()
@@ -2512,7 +2548,7 @@ def test_clean_postprocessing_stale_outputs_removes_reference_outputs(tmp_path):
 
 def test_format_overview_panel_title_wraps_long_titles():
     title = (
-        "Reconstructed Water Probability Workflow (conf=0.63) "
+        "Reconstructed AWEI Water-Index Workflow (conf=0.63) "
         "HIGH-UNCERTAINTY FALLBACK-TO-BASELINE + Datum-corrected shoreline"
     )
 

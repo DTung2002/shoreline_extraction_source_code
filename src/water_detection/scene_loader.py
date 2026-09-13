@@ -5,8 +5,12 @@ import numpy as np
 from rasterio.enums import Resampling
 from rasterio.windows import Window, transform as window_transform
 
-from src.config.config import DEFAULT_SLOPE_LOGIT_CONFIG, DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG
-from src.features.indices import compute_mndwi, compute_ndwi
+from src.config.config import (
+    DEFAULT_AWEI_CONFIG,
+    DEFAULT_SLOPE_LOGIT_CONFIG,
+    DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG,
+)
+from src.features.indices import compute_awei_sh, compute_mndwi, compute_ndwi
 from src.io.s2_reader import (
     get_band_profile,
     get_band_profile_remote,
@@ -14,7 +18,7 @@ from src.io.s2_reader import (
     load_s2_bands_remote,
     read_band_remote,
 )
-from src.model.probability import compute_probability, compute_slope_logit_penalty
+from src.model.water_score import compute_awei_water_score, compute_slope_logit_penalty
 from src.preprocessing.aoi import calculate_crop_window
 from src.preprocessing.masking import (
     build_clear_mask,
@@ -129,7 +133,7 @@ def _resolve_scene_dem_layers(
         )
 
     if resolved_dem_path is None:
-        warning_message = "DEM could not be resolved for slope-aware probability / tidal datum correction."
+        warning_message = "DEM could not be resolved for the AWEI terrain score / tidal datum correction."
         warnings.warn(warning_message)
         return {
             "dem_data": None,
@@ -166,6 +170,33 @@ def _resolve_scene_dem_layers(
         }
 
 
+def _build_awei_score_fields(b02, b03, nir, swir1, swir2, clear_mask, slope_penalty=None):
+    """Build AWEI and its bounded score used by the contour engine."""
+    awei_config = dict(DEFAULT_AWEI_CONFIG)
+    awei = compute_awei_sh(
+        b02,
+        b03,
+        nir,
+        swir1,
+        swir2,
+        mask=clear_mask,
+    )
+    score_raw = compute_awei_water_score(
+        awei,
+        threshold=awei_config["threshold"],
+        scale=awei_config["score_scale"],
+    )
+    score = compute_awei_water_score(
+        awei,
+        threshold=awei_config["threshold"],
+        scale=awei_config["score_scale"],
+        slope_penalty=slope_penalty,
+    )
+    score_raw[~np.asarray(clear_mask, dtype=bool)] = 0.0
+    score[~np.asarray(clear_mask, dtype=bool)] = 0.0
+    return awei, score_raw.astype(np.float32), score.astype(np.float32), awei_config
+
+
 def load_water_detection_scene(
     safe_path,
     geojson_aoi=None,
@@ -184,7 +215,7 @@ def load_water_detection_scene(
         resolved_crop = calculate_crop_window(geojson_aoi, source_profile)
 
     profile = _crop_profile(source_profile, resolved_crop)
-    b02, b03, b04, nir, swir, profile = load_s2_bands(
+    b02, b03, b04, nir, swir, swir2, profile = load_s2_bands(
         safe_path,
         target_profile=profile,
     )
@@ -213,39 +244,33 @@ def load_water_detection_scene(
         max_penalty=slope_config.get("max_penalty", DEFAULT_SLOPE_LOGIT_CONFIG["max_penalty"]),
         slope_in_degrees=True,
     )
-    prob_raw = compute_probability(
-        mndwi,
-        nir=nir,
-        swir=swir,
-    ).astype("float32")
-    prob_raw[~clear_mask] = 0.0
+    awei, water_score_raw, water_score, awei_config = _build_awei_score_fields(
+        b02,
+        b03,
+        nir,
+        swir,
+        swir2,
+        clear_mask,
+        slope_penalty=slope_penalty,
+    )
 
-    prob = compute_probability(
-        mndwi,
-        nir=nir,
-        swir=swir,
-        slope=dem_layers["slope_degrees"],
-        elevation=dem_layers["dem_data"],
-        slope_penalty_weight=slope_config.get("weight", DEFAULT_SLOPE_LOGIT_CONFIG["weight"]) if slope_config.get("enabled") else 0.0,
-        slope_threshold_deg=slope_config.get("slope_threshold_deg", DEFAULT_SLOPE_LOGIT_CONFIG["slope_threshold_deg"]),
-        elevation_threshold_m=slope_config.get("elevation_threshold_m", DEFAULT_SLOPE_LOGIT_CONFIG["elevation_threshold_m"]),
-        max_slope_penalty=slope_config.get("max_penalty", DEFAULT_SLOPE_LOGIT_CONFIG["max_penalty"]),
-        slope_in_degrees=True,
-        precomputed_slope_penalty=slope_penalty,
-    ).astype("float32")
-    prob[~clear_mask] = 0.0
-
-    land_mask = build_land_mask(b03, b04, nir, swir, clear_mask)
+    land_mask = build_land_mask(
+        b03,
+        b04,
+        nir,
+        swir,
+        clear_mask,
+        water_index=awei,
+        water_index_threshold=awei_config["threshold"],
+    )
     land_mask_raw = land_mask.copy()
-    land_mask_raw &= ~(prob_raw >= 0.5)
-    land_mask &= ~(prob >= 0.5)
     clear_mask[nodata_mask] = False
     land_mask[nodata_mask] = False
     land_mask_raw[nodata_mask] = False
     ndwi[nodata_mask] = -1.0
     mndwi[nodata_mask] = -1.0
-    prob_raw[nodata_mask] = 0.0
-    prob[nodata_mask] = 0.0
+    water_score_raw[nodata_mask] = 0.0
+    water_score[nodata_mask] = 0.0
     vis_rgb = _build_visual_rgb(b02, b03, b04, nodata_mask)
     raw_rgb = _build_raw_rgb(b02, b03, b04, nodata_mask)
 
@@ -255,17 +280,23 @@ def load_water_detection_scene(
         "b04": b04,
         "nir": nir,
         "swir": swir,
+        "swir2": swir2,
         "ndwi": ndwi,
         "mndwi": mndwi,
-        "prob_raw": prob_raw,
-        "prob": prob,
-        "prob_raw_observed": prob_raw.copy(),
-        "prob_observed": prob.copy(),
+        "awei": awei,
+        "awei_observed": awei.copy(),
+        "water_index_name": awei_config["variant"],
+        "water_index_threshold": float(awei_config["threshold"]),
+        "water_index_config": awei_config,
+        "water_score_raw": water_score_raw,
+        "water_score": water_score,
+        "water_score_raw_observed": water_score_raw.copy(),
+        "water_score_observed": water_score.copy(),
         "clear_mask": clear_mask,
         "land_mask_raw": land_mask_raw,
         "land_mask": land_mask,
         "nodata_mask": nodata_mask,
-        "prob_inpainted": False,
+        "water_score_inpainted": False,
         "dem_data": dem_layers["dem_data"],
         "dem_profile": dem_layers["dem_profile"],
         "dem_path": dem_layers["dem_path"],
@@ -313,7 +344,7 @@ def load_water_detection_scene_remote(
         clear_mask_source: 'scl_or_qa' or 'spectral'.
 
     Returns:
-        dict: Same structure as load_water_detection_scene().
+        dict: Scene inputs with AWEI_sh as the primary water index.
     """
     if clear_mask_source not in ("scl_or_qa", "spectral"):
         raise ValueError("clear_mask_source must be either 'scl_or_qa' or 'spectral'")
@@ -324,7 +355,7 @@ def load_water_detection_scene_remote(
         resolved_crop = calculate_crop_window(geojson_aoi, source_profile)
 
     profile = _crop_profile(source_profile, resolved_crop)
-    b02, b03, b04, nir, swir, profile = load_s2_bands_remote(
+    b02, b03, b04, nir, swir, swir2, profile = load_s2_bands_remote(
         asset_urls,
         target_profile=profile,
     )
@@ -363,39 +394,33 @@ def load_water_detection_scene_remote(
         max_penalty=slope_config.get("max_penalty", DEFAULT_SLOPE_LOGIT_CONFIG["max_penalty"]),
         slope_in_degrees=True,
     )
-    prob_raw = compute_probability(
-        mndwi,
-        nir=nir,
-        swir=swir,
-    ).astype("float32")
-    prob_raw[~clear_mask] = 0.0
+    awei, water_score_raw, water_score, awei_config = _build_awei_score_fields(
+        b02,
+        b03,
+        nir,
+        swir,
+        swir2,
+        clear_mask,
+        slope_penalty=slope_penalty,
+    )
 
-    prob = compute_probability(
-        mndwi,
-        nir=nir,
-        swir=swir,
-        slope=dem_layers["slope_degrees"],
-        elevation=dem_layers["dem_data"],
-        slope_penalty_weight=slope_config.get("weight", DEFAULT_SLOPE_LOGIT_CONFIG["weight"]) if slope_config.get("enabled") else 0.0,
-        slope_threshold_deg=slope_config.get("slope_threshold_deg", DEFAULT_SLOPE_LOGIT_CONFIG["slope_threshold_deg"]),
-        elevation_threshold_m=slope_config.get("elevation_threshold_m", DEFAULT_SLOPE_LOGIT_CONFIG["elevation_threshold_m"]),
-        max_slope_penalty=slope_config.get("max_penalty", DEFAULT_SLOPE_LOGIT_CONFIG["max_penalty"]),
-        slope_in_degrees=True,
-        precomputed_slope_penalty=slope_penalty,
-    ).astype("float32")
-    prob[~clear_mask] = 0.0
-
-    land_mask = build_land_mask(b03, b04, nir, swir, clear_mask)
+    land_mask = build_land_mask(
+        b03,
+        b04,
+        nir,
+        swir,
+        clear_mask,
+        water_index=awei,
+        water_index_threshold=awei_config["threshold"],
+    )
     land_mask_raw = land_mask.copy()
-    land_mask_raw &= ~(prob_raw >= 0.5)
-    land_mask &= ~(prob >= 0.5)
     clear_mask[nodata_mask] = False
     land_mask[nodata_mask] = False
     land_mask_raw[nodata_mask] = False
     ndwi[nodata_mask] = -1.0
     mndwi[nodata_mask] = -1.0
-    prob_raw[nodata_mask] = 0.0
-    prob[nodata_mask] = 0.0
+    water_score_raw[nodata_mask] = 0.0
+    water_score[nodata_mask] = 0.0
     vis_rgb = _build_visual_rgb(b02, b03, b04, nodata_mask)
     raw_rgb = _build_raw_rgb(b02, b03, b04, nodata_mask)
 
@@ -405,17 +430,23 @@ def load_water_detection_scene_remote(
         "b04": b04,
         "nir": nir,
         "swir": swir,
+        "swir2": swir2,
         "ndwi": ndwi,
         "mndwi": mndwi,
-        "prob_raw": prob_raw,
-        "prob": prob,
-        "prob_raw_observed": prob_raw.copy(),
-        "prob_observed": prob.copy(),
+        "awei": awei,
+        "awei_observed": awei.copy(),
+        "water_index_name": awei_config["variant"],
+        "water_index_threshold": float(awei_config["threshold"]),
+        "water_index_config": awei_config,
+        "water_score_raw": water_score_raw,
+        "water_score": water_score,
+        "water_score_raw_observed": water_score_raw.copy(),
+        "water_score_observed": water_score.copy(),
         "clear_mask": clear_mask,
         "land_mask_raw": land_mask_raw,
         "land_mask": land_mask,
         "nodata_mask": nodata_mask,
-        "prob_inpainted": False,
+        "water_score_inpainted": False,
         "dem_data": dem_layers["dem_data"],
         "dem_profile": dem_layers["dem_profile"],
         "dem_path": dem_layers["dem_path"],

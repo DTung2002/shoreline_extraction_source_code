@@ -8,7 +8,7 @@ from skimage import morphology
 
 from src.config.config import DEFAULT_CLOUD_EXCLUSION_BUFFER_PX
 from src.reconstruction.reconstructor import ShorelineReconstructor, reconstruct_shoreline
-from src.reconstruction.spatial_inpainting import inpaint_water_probability
+from src.reconstruction.spatial_inpainting import inpaint_water_score
 
 
 MAX_RECONSTRUCTED_SEGMENTS_FACTOR = 4
@@ -72,13 +72,13 @@ def _merge_reconstructed_shorelines(base_shorelines, reconstructed_shorelines, r
 
 
 def _cloud_exclusion_mask(scene_inputs, allow_mask=None):
-    prob = np.asarray(scene_inputs["prob"])
+    water_score = np.asarray(scene_inputs["water_score"])
     clear_mask = np.asarray(
-        scene_inputs.get("clear_mask", np.ones_like(prob, dtype=bool)),
+        scene_inputs.get("clear_mask", np.ones_like(water_score, dtype=bool)),
         dtype=bool,
     )
     nodata_mask = np.asarray(
-        scene_inputs.get("nodata_mask", np.zeros_like(prob, dtype=bool)),
+        scene_inputs.get("nodata_mask", np.zeros_like(water_score, dtype=bool)),
         dtype=bool,
     )
     exclusion_mask = (~clear_mask) | nodata_mask
@@ -221,20 +221,20 @@ def apply_cloud_reconstruction(scene_inputs, timestamp, location, dem_path=None,
     dem_weight = config.get('dem_weight', 0.3)
     tide_method = config.get('tide_method', 'pyTMD')
 
-    prob_map = scene_inputs.get('prob')
+    water_score_map = scene_inputs.get('water_score')
     clear_mask = scene_inputs.get('clear_mask')
     profile = scene_inputs.get('profile')
     dem_data = scene_inputs.get('dem_data')
     dem_profile = scene_inputs.get('dem_profile')
     slope_data = scene_inputs.get('slope')
 
-    if prob_map is None or clear_mask is None:
-        warnings.warn("Missing prob or clear_mask in scene_inputs. Skipping reconstruction.")
+    if water_score_map is None or clear_mask is None:
+        warnings.warn("Missing water_score or clear_mask in scene_inputs. Skipping reconstruction.")
         scene_inputs['reconstruction_applied'] = False
         return scene_inputs
 
     if np.all(clear_mask):
-        scene_inputs['prob_reconstructed'] = np.asarray(prob_map, dtype=np.float32).copy()
+        scene_inputs['water_score_reconstructed'] = np.asarray(water_score_map, dtype=np.float32).copy()
         scene_inputs['reconstruction_confidence'] = {
             'confidence': 1.0,
             'components': {'gap': 1.0, 'geometry': 1.0, 'dem': 1.0, 'tide': 1.0, 'slope': 1.0},
@@ -254,7 +254,7 @@ def apply_cloud_reconstruction(scene_inputs, timestamp, location, dem_path=None,
         scene_inputs['reconstruction_applied'] = False
         return scene_inputs
 
-    water_mask = np.asarray(prob_map, dtype=np.float32) >= 0.5
+    water_mask = np.asarray(water_score_map, dtype=np.float32) >= 0.5
 
     try:
         result = reconstruct_shoreline(
@@ -278,15 +278,15 @@ def apply_cloud_reconstruction(scene_inputs, timestamp, location, dem_path=None,
             result.get('reconstruction_zone_mask', gap_mask),
             dtype=bool,
         )
-        probability_reconstruction_mask = reconstruction_zone_mask | (~np.asarray(clear_mask, dtype=bool))
-        reconstructed_prob = inpaint_water_probability(
-            prob_map,
-            probability_reconstruction_mask,
+        water_score_reconstruction_mask = reconstruction_zone_mask | (~np.asarray(clear_mask, dtype=bool))
+        reconstructed_water_score = inpaint_water_score(
+            water_score_map,
+            water_score_reconstruction_mask,
             result['reconstructed_water_mask'],
             honor_reconstructed_mask=True,
         )
 
-        scene_inputs['prob_reconstructed'] = reconstructed_prob
+        scene_inputs['water_score_reconstructed'] = reconstructed_water_score
         scene_inputs['reconstruction_confidence'] = result['confidence']
         scene_inputs['reconstruction_zone_mask'] = reconstruction_zone_mask
         scene_inputs['reconstructed_shorelines'] = list(result.get('reconstructed_shorelines', []))
@@ -298,8 +298,8 @@ def apply_cloud_reconstruction(scene_inputs, timestamp, location, dem_path=None,
         scene_inputs['reconstruction_report'] = result.get('report', '')
         scene_inputs['water_mask_reconstructed'] = result['reconstructed_water_mask']
     except Exception as exc:
-        warnings.warn(f"Cloud reconstruction failed: {exc}. Using original probability map.")
-        scene_inputs['prob_reconstructed'] = np.asarray(prob_map, dtype=np.float32).copy()
+        warnings.warn(f"Cloud reconstruction failed: {exc}. Using original water_score map.")
+        scene_inputs['water_score_reconstructed'] = np.asarray(water_score_map, dtype=np.float32).copy()
         scene_inputs['reconstruction_confidence'] = {
             'confidence': 0.0,
             'components': {'gap': 0.0, 'geometry': 0.0, 'dem': 0.0, 'tide': 0.0, 'slope': 0.0},
@@ -348,7 +348,7 @@ def reconstruct_and_extract_shoreline(
     base_result = list(base_shorelines or [])
     if not base_result:
         base_result = extract_shoreline(
-            scene_inputs['prob'],
+            scene_inputs['water_score'],
             land_mask=scene_inputs.get('land_mask'),
             exclusion_mask=_cloud_exclusion_mask(scene_inputs),
             exclusion_buffer_px=DEFAULT_CLOUD_EXCLUSION_BUFFER_PX,
@@ -358,17 +358,17 @@ def reconstruct_and_extract_shoreline(
     reconstruction_generated = bool(updated_inputs.get("reconstruction_applied", False))
     use_reconstruction, fallback_reason = _should_use_reconstruction(base_result, updated_inputs)
     if use_reconstruction:
-        prob_map = updated_inputs.get('prob_reconstructed', scene_inputs['prob'])
+        water_score_map = updated_inputs.get('water_score_reconstructed', scene_inputs['water_score'])
         reconstruction_shoreline_config = dict(shoreline_config)
         reconstruction_shoreline_config.setdefault("support_gap_max_points", 12000)
         shorelines = extract_shoreline(
-            prob_map,
+            water_score_map,
             land_mask=scene_inputs.get('land_mask'),
             exclusion_mask=_cloud_exclusion_mask(
                 scene_inputs,
                 allow_mask=updated_inputs.get(
                     'reconstruction_zone_mask',
-                    np.zeros_like(scene_inputs['prob'], dtype=bool),
+                    np.zeros_like(scene_inputs['water_score'], dtype=bool),
                 ),
             ),
             exclusion_buffer_px=DEFAULT_CLOUD_EXCLUSION_BUFFER_PX,
@@ -378,7 +378,7 @@ def reconstruct_and_extract_shoreline(
             shorelines = _merge_reconstructed_shorelines(
                 base_result,
                 updated_inputs.get('reconstructed_shorelines', []),
-                updated_inputs.get('reconstruction_zone_mask', np.zeros_like(scene_inputs['prob'], dtype=bool)),
+                updated_inputs.get('reconstruction_zone_mask', np.zeros_like(scene_inputs['water_score'], dtype=bool)),
             )
         warning_reason = updated_inputs.get("reconstruction_warning_reason")
         if warning_reason:
@@ -389,7 +389,7 @@ def reconstruct_and_extract_shoreline(
                     f"{report}\n{warning_note}" if report else warning_note
                 )
     else:
-        prob_map = scene_inputs['prob']
+        water_score_map = scene_inputs['water_score']
         shorelines = base_result
         updated_inputs['reconstruction_applied'] = False
         if fallback_reason:
@@ -413,12 +413,12 @@ def reconstruct_and_extract_shoreline(
         'reconstruction_applied': updated_inputs.get('reconstruction_applied', False),
         'reconstruction_decision': decision,
         'report': updated_inputs.get('reconstruction_report', ''),
-        'prob_map_used': prob_map,
+        'water_score_map_used': water_score_map,
         'reconstruction_fallback_reason': updated_inputs.get('reconstruction_fallback_reason'),
         'reconstruction_segment_filtering': updated_inputs.get('reconstruction_segment_filtering'),
         'reconstruction_zone_mask': updated_inputs.get(
             'reconstruction_zone_mask',
-            np.zeros_like(scene_inputs['prob'], dtype=bool),
+            np.zeros_like(scene_inputs['water_score'], dtype=bool),
         ),
         'reconstruction_gap_info': updated_inputs.get('reconstruction_gap_info'),
     }

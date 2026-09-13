@@ -30,8 +30,9 @@ from src.postprocess.tidal_datum_correction import (
 from src.reconstruction.dem_integration import estimate_profile_pixel_size, fetch_copernicus_dem_for_profile
 from src.reconstruction.tide import validate_tide_data
 from src.reconstruction.workflow import reconstruct_and_extract_shoreline
+from src.io.save_vector import save_shoreline
 from src.water_detection.workflows import (
-    run_probability_water_detection,
+    run_awei_water_detection,
 )
 
 
@@ -111,6 +112,10 @@ def _scene_output_root(output_root, scene_id=None):
 def _method_output_paths(output_root, method_name, scene_id=None, file_stem=None):
     scene_root = _scene_output_root(output_root, scene_id=scene_id)
     stem = file_stem or method_name
+    vector_stem = {
+        "target_awei": "target_awei_observed_shoreline",
+        "postprocessed": "postprocessed_shoreline",
+    }.get(stem, f"{stem}_shoreline")
     return {
         "overview": scene_root / "png" / f"{stem}_overview.png",
         "map_png": scene_root / "png" / f"{stem}_shoreline_map.png",
@@ -118,6 +123,7 @@ def _method_output_paths(output_root, method_name, scene_id=None, file_stem=None
         "tidal_correction_overlay": scene_root / "png" / f"{stem}_tidal_correction_before_after.png",
         "tidal_correction_metrics": scene_root / "png" / f"{stem}_tidal_correction_metrics.png",
         "metadata": scene_root / "json" / f"{stem}_metadata.json",
+        "vector_geojson": scene_root / "geojson" / f"{vector_stem}.geojson",
     }
 
 
@@ -373,6 +379,86 @@ def _apply_shoreline_refinement_to_result(
     postprocess["shoreline_refinement"] = refinement["metadata"]
     postprocess["clear_observation_anchor"] = anchor["metadata"]
     postprocess["final_output_segments"] = len(anchor["shorelines"])
+    updated["postprocess"] = postprocess
+    return updated
+
+
+def _apply_land_boundary_guard(result, scene_inputs, shoreline_refinement_config=None):
+    """Keep final shoreline vertices on the water side of supported land.
+
+    Temporal guidance and tidal displacement operate on vectors after the
+    spectral contour has been extracted. A small inland shift can therefore
+    survive even when the original AWEI contour was valid. This guard uses
+    scene land support as a generic geometric constraint and snaps only
+    vertices that fall inside land near its boundary.
+    """
+    config = {**DEFAULT_SHORELINE_REFINEMENT_CONFIG, **(shoreline_refinement_config or {})}
+    updated = dict(result)
+    postprocess = dict(updated.get("postprocess") or {})
+    shorelines = [
+        _deduplicate_segment_coords(np.asarray(segment, dtype=np.float32))
+        for segment in (result.get("shorelines") or [])
+        if np.asarray(segment).ndim == 2 and np.asarray(segment).shape[0] >= 2
+    ]
+    metadata = {
+        "enabled": bool(config.get("land_boundary_guard_enabled", True)),
+        "applied": False,
+        "input_vertices": int(sum(len(segment) for segment in shorelines)),
+        "snapped_vertices": 0,
+        "max_snap_distance_px": float(config.get("land_boundary_max_snap_distance_px", 20.0)),
+        "reason": None,
+    }
+    if not metadata["enabled"]:
+        metadata["reason"] = "Land-boundary guard disabled."
+        postprocess["land_boundary_guard"] = metadata
+        updated["postprocess"] = postprocess
+        return updated
+
+    land_mask = scene_inputs.get("land_mask")
+    if land_mask is None:
+        metadata["reason"] = "No scene land support was supplied."
+        postprocess["land_boundary_guard"] = metadata
+        updated["postprocess"] = postprocess
+        return updated
+
+    land_mask = np.asarray(land_mask, dtype=bool)
+    if land_mask.ndim != 2 or not np.any(land_mask):
+        metadata["reason"] = "Scene land support is empty."
+        postprocess["land_boundary_guard"] = metadata
+        updated["postprocess"] = postprocess
+        return updated
+    if np.all(land_mask):
+        metadata["reason"] = "Scene land support has no non-land boundary pixels."
+        postprocess["land_boundary_guard"] = metadata
+        updated["postprocess"] = postprocess
+        return updated
+
+    land_distance, nearest_non_land = distance_transform_edt(
+        land_mask,
+        return_indices=True,
+    )
+    max_snap_distance = max(float(metadata["max_snap_distance_px"]), 0.0)
+    corrected = []
+    for segment in shorelines:
+        updated_segment = segment.copy()
+        rows = np.clip(np.rint(segment[:, 1]).astype(int), 0, land_mask.shape[0] - 1)
+        cols = np.clip(np.rint(segment[:, 0]).astype(int), 0, land_mask.shape[1] - 1)
+        inside_land = land_mask[rows, cols]
+        snap = inside_land & (land_distance[rows, cols] <= max_snap_distance)
+        if np.any(snap):
+            snap_rows = nearest_non_land[0, rows[snap], cols[snap]]
+            snap_cols = nearest_non_land[1, rows[snap], cols[snap]]
+            updated_segment[snap, 0] = snap_cols.astype(np.float32)
+            updated_segment[snap, 1] = snap_rows.astype(np.float32)
+            metadata["snapped_vertices"] += int(np.count_nonzero(snap))
+        corrected.append(_deduplicate_segment_coords(updated_segment))
+
+    metadata["applied"] = metadata["snapped_vertices"] > 0
+    if not metadata["applied"]:
+        metadata["reason"] = "No shoreline vertices fell inside supported land within the correction distance."
+    postprocess["land_boundary_guard"] = metadata
+    postprocess["final_output_segments"] = len(corrected)
+    updated["shorelines"] = corrected
     updated["postprocess"] = postprocess
     return updated
 
@@ -943,28 +1029,28 @@ def run_reconstructed_water_detection(
     shoreline_config=None,
     fallback_result=None,
     source_field=None,
-    method_name="water_probability_reconstructed",
-    display_label="Reconstructed Water Probability Map",
-    title_prefix="Reconstructed Water Probability Workflow",
+    method_name="awei_reconstructed",
+    display_label="Reconstructed AWEI_sh Water Score Map",
+    title_prefix="Reconstructed AWEI_sh Water-Index Workflow",
 ):
     """
     Run the single-temporal reconstruction pipeline as an additional shoreline method.
     """
-    source_prob = np.asarray(
-        scene_inputs["prob"] if source_field is None else source_field,
+    source_water_score = np.asarray(
+        scene_inputs["water_score"] if source_field is None else source_field,
         dtype=np.float32,
     )
     clear_mask = np.asarray(scene_inputs.get("clear_mask"), dtype=bool)
     if clear_mask.size > 0 and np.all(clear_mask):
         fallback_shorelines = [] if fallback_result is None else list(fallback_result.get("shorelines", []))
-        prob_map = np.asarray(
-            source_prob if fallback_result is None else fallback_result.get("display_field", source_prob),
+        water_score_map = np.asarray(
+            source_water_score if fallback_result is None else fallback_result.get("display_field", source_water_score),
             dtype=np.float32,
         )
         return {
             "method": method_name,
             "shorelines": fallback_shorelines,
-            "display_field": prob_map,
+            "display_field": water_score_map,
             "display_label": display_label,
             "display_range": (0.0, 1.0),
             "title": f"{title_prefix} (conf=1.00)",
@@ -982,7 +1068,7 @@ def run_reconstructed_water_detection(
         }
 
     reconstruction_inputs = dict(scene_inputs)
-    reconstruction_inputs["prob"] = source_prob
+    reconstruction_inputs["water_score"] = source_water_score
     result = reconstruct_and_extract_shoreline(
         scene_inputs=reconstruction_inputs,
         timestamp=timestamp,
@@ -993,7 +1079,7 @@ def run_reconstructed_water_detection(
         base_shorelines=None if fallback_result is None else fallback_result.get("shorelines"),
     )
 
-    prob_map_used = np.asarray(result["prob_map_used"], dtype=np.float32)
+    water_score_map_used = np.asarray(result["water_score_map_used"], dtype=np.float32)
     confidence = result.get("reconstruction", {})
     overall_confidence = confidence.get("confidence", 0.0)
     uncertainty_suffix = " HIGH-UNCERTAINTY" if confidence.get("high_uncertainty", False) else ""
@@ -1002,7 +1088,7 @@ def run_reconstructed_water_detection(
     return {
         "method": method_name,
         "shorelines": result["shorelines"],
-        "display_field": prob_map_used,
+        "display_field": water_score_map_used,
         "display_label": display_label,
         "display_range": (0.0, 1.0),
         "title": (
@@ -1018,10 +1104,6 @@ def run_reconstructed_water_detection(
         "reconstruction_zone_mask": result.get("reconstruction_zone_mask"),
         "reconstruction_gap_info": result.get("reconstruction_gap_info"),
     }
-
-
-run_reconstructed_probability_water_detection = run_reconstructed_water_detection
-
 
 def _deduplicate_segment_coords(coords):
     coords = np.asarray(coords, dtype=np.float32)
@@ -1101,14 +1183,14 @@ def _shoreline_transition_supported_vertices(
         offset = normals * float(offset_px)
         left_coords = coords + offset
         right_coords = coords - offset
-        left_prob = _sample_array_at_coords(score_field, left_coords)
-        right_prob = _sample_array_at_coords(score_field, right_coords)
+        left_score = _sample_array_at_coords(score_field, left_coords)
+        right_score = _sample_array_at_coords(score_field, right_coords)
         left_clear = _sample_array_at_coords(clear_mask, left_coords)
         right_clear = _sample_array_at_coords(clear_mask, right_coords)
-        valid_pair = left_clear & right_clear & np.isfinite(left_prob) & np.isfinite(right_prob)
+        valid_pair = left_clear & right_clear & np.isfinite(left_score) & np.isfinite(right_score)
         contrast = (
-            ((left_prob >= float(high_threshold)) & (right_prob <= float(low_threshold)))
-            | ((right_prob >= float(high_threshold)) & (left_prob <= float(low_threshold)))
+            ((left_score >= float(high_threshold)) & (right_score <= float(low_threshold)))
+            | ((right_score >= float(high_threshold)) & (left_score <= float(low_threshold)))
         )
         supported |= valid_pair & contrast
     return supported
@@ -1489,9 +1571,9 @@ def _apply_temporal_reference_guide(
         return results
 
     target_method = target_method or (
-        "water_probability_reconstructed"
-        if "water_probability_reconstructed" in results
-        else "water_probability"
+        "awei_reconstructed"
+        if "awei_reconstructed" in results
+        else "awei"
     )
     target = results.get(target_method)
     if target is None:
@@ -1545,7 +1627,7 @@ def _apply_temporal_reference_guide(
     )
     cloud_mask = ~clear_mask
     bridge_mask = cloud_mask | reconstruction_zone_mask
-    display_field = np.asarray(target.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
+    display_field = np.asarray(target.get("display_field", scene_inputs.get("water_score")), dtype=np.float32)
     observed_transition_support = _dilate_mask(
         _transition_support_mask(display_field, clear_mask, radius_px=10.0, threshold=0.5),
         18,
@@ -1621,7 +1703,7 @@ def _apply_temporal_reference_guide(
         and clear_supplement_openness_radius_px is not None
         and clear_supplement_min_mean_water_fraction is not None
     ):
-        display_field = np.asarray(target.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
+        display_field = np.asarray(target.get("display_field", scene_inputs.get("water_score")), dtype=np.float32)
         target_water_mask = display_field >= 0.5
         filtered_supplements = []
         for segment in supplements:
@@ -1698,9 +1780,9 @@ def _apply_temporal_reference_guide(
     return results
 
 
-def _build_temporal_probability_candidate(
+def _build_temporal_water_score_candidate(
     scene_inputs,
-    probability_result,
+    awei_result,
     temporal_reference_result=None,
     *,
     temporal_reference_metadata=None,
@@ -1709,25 +1791,25 @@ def _build_temporal_probability_candidate(
     if temporal_reference_result is None:
         return None
 
-    candidate_seed = dict(probability_result)
-    candidate_seed["shorelines"] = list(probability_result.get("shorelines", []))
-    candidate_seed["postprocess"] = dict(probability_result.get("postprocess") or {})
+    candidate_seed = dict(awei_result)
+    candidate_seed["shorelines"] = list(awei_result.get("shorelines", []))
+    candidate_seed["postprocess"] = dict(awei_result.get("postprocess") or {})
     candidate_seed = _remove_temporal_seed_cloud_edge_runs(
         candidate_seed,
         scene_inputs,
     )
     guided_results = _apply_temporal_reference_guide(
-        {"water_probability": candidate_seed},
+        {"awei": candidate_seed},
         scene_inputs,
         temporal_reference_result,
         reference_metadata=temporal_reference_metadata,
         datum_correction_config=scene_inputs.get("datum_correction_config"),
-        target_method="water_probability",
+        target_method="awei",
         metadata_key="temporal_reference_guide",
         max_reference_tide_delta_m=max_reference_tide_delta_m,
-        **DEFAULT_TEMPORAL_REFERENCE_CONFIG["probability_candidate_guide"],
+        **DEFAULT_TEMPORAL_REFERENCE_CONFIG["awei_candidate_guide"],
     )
-    guided = guided_results.get("water_probability")
+    guided = guided_results.get("awei")
     if guided is None:
         return None
 
@@ -1737,15 +1819,16 @@ def _build_temporal_probability_candidate(
     if not temporal_guide.get("applied", False):
         return None
 
-    temporal["method"] = "water_probability_temporal"
-    temporal["display_label"] = "Temporal-guided Water Probability Map"
-    temporal["title"] = "Water Probability Workflow + Temporal reference morphology"
+    temporal["method"] = "awei_temporal"
+    water_index_name = temporal.get("water_index_name") or "AWEI_sh"
+    temporal["display_label"] = f"Temporal-guided {water_index_name} Water Score Map"
+    temporal["title"] = f"{water_index_name} Water-Index Workflow + Temporal reference morphology"
     temporal["observed_clear_anchor_shorelines"] = [
         np.asarray(segment, dtype=np.float32).copy()
-        for segment in probability_result.get("shorelines", [])
+        for segment in awei_result.get("shorelines", [])
         if np.asarray(segment).ndim == 2 and np.asarray(segment).shape[0] >= 2
     ]
-    postprocess["source_method"] = "water_probability"
+    postprocess["source_method"] = "awei"
     postprocess["final_output_segments"] = len(temporal.get("shorelines", []))
     temporal["postprocess"] = postprocess
     temporal = _apply_final_temporal_gap_bridge(
@@ -1776,7 +1859,7 @@ def _remove_temporal_seed_cloud_edge_runs(
         return result
 
     cloud_influence = _dilate_mask(~clear_mask, cloud_buffer_px)
-    score_field = np.asarray(result.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
+    score_field = np.asarray(result.get("display_field", scene_inputs.get("water_score")), dtype=np.float32)
     filtered = []
     removed_runs = 0
     removed_points = 0
@@ -1840,7 +1923,7 @@ def _remove_temporal_seed_cloud_edge_runs(
         "cloud_buffer_px": int(cloud_buffer_px),
         "min_run_points": int(min_run_points),
         "min_piece_points": int(min_piece_points),
-        "purpose": "remove unsupported cloud-edge PROB runs before temporal reference completion",
+        "purpose": "remove unsupported cloud-edge score runs before temporal reference completion",
     }
     postprocess["final_output_segments"] = len(filtered)
     updated["postprocess"] = postprocess
@@ -1849,9 +1932,9 @@ def _remove_temporal_seed_cloud_edge_runs(
 
 def _build_temporal_morphology_reconstruction_candidate(temporal_result):
     reconstructed = dict(temporal_result)
-    reconstructed["method"] = "water_probability_reconstructed"
-    reconstructed["display_label"] = "Reconstructed Water Probability Map"
-    reconstructed["title"] = "Reconstructed Water Probability Workflow + Temporal morphology"
+    reconstructed["method"] = "awei_reconstructed"
+    reconstructed["display_label"] = "Reconstructed AWEI_sh Water Score Map"
+    reconstructed["title"] = "Reconstructed AWEI_sh Water-Index Workflow + Temporal morphology"
     reconstructed["reconstruction"] = {
         "confidence": 0.82,
         "components": {
@@ -1962,7 +2045,7 @@ def _apply_final_temporal_gap_bridge(
             datum_correction_config=datum_correction_config,
         )
 
-    display_field = np.asarray(result.get("display_field", scene_inputs.get("prob")), dtype=np.float32)
+    display_field = np.asarray(result.get("display_field", scene_inputs.get("water_score")), dtype=np.float32)
     observed_transition_support = _dilate_mask(
         _transition_support_mask(display_field, clear_mask, radius_px=10.0, threshold=0.5),
         18,
@@ -2853,8 +2936,8 @@ def _preserve_observed_clear_shorelines(
     results,
     scene_inputs,
     *,
-    target_method="water_probability_reconstructed",
-    baseline_method="water_probability",
+    target_method="awei_reconstructed",
+    baseline_method="awei",
     metadata_key="observed_clear_preservation",
     missing_distance_px=25.0,
     min_points=24,
@@ -2909,7 +2992,7 @@ def _preserve_observed_clear_shorelines(
         min_points=min_points,
     )
     baseline_water_mask = np.asarray(
-        baseline.get("display_field", scene_inputs.get("prob", np.zeros_like(clear_mask))),
+        baseline.get("display_field", scene_inputs.get("water_score", np.zeros_like(clear_mask))),
         dtype=np.float32,
     ) >= 0.5
     preserved, dropped_low_openness = _filter_segments_by_local_water_openness(
@@ -2968,10 +3051,10 @@ def run_method_suite(
 ):
     datum_config = {**DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG, **(datum_correction_config or {})}
     scene_inputs = {**scene_inputs, "datum_correction_config": datum_config}
-    probability_result = run_probability_water_detection(scene_inputs, upsample=upsample)
-    temporal_probability_result = None
+    awei_result = run_awei_water_detection(scene_inputs, upsample=upsample)
+    temporal_awei_result = None
     results = {
-        probability_result["method"]: probability_result,
+        awei_result["method"]: awei_result,
     }
 
     timestamp = None
@@ -3020,15 +3103,15 @@ def run_method_suite(
                 "target_sea_state_warning": tide_info.get("sea_state_warning"),
             }
 
-    temporal_probability_result = _build_temporal_probability_candidate(
+    temporal_awei_result = _build_temporal_water_score_candidate(
         scene_inputs,
-        probability_result,
+        awei_result,
         temporal_reference_result,
         temporal_reference_metadata=temporal_reference_metadata,
         max_reference_tide_delta_m=max_reference_tide_delta_m,
     )
-    if temporal_probability_result is not None:
-        results[temporal_probability_result["method"]] = temporal_probability_result
+    if temporal_awei_result is not None:
+        results[temporal_awei_result["method"]] = temporal_awei_result
 
     if enable_reconstruction:
         if safe_path is None:
@@ -3038,9 +3121,9 @@ def run_method_suite(
         use_temporal_morphology = bool(
             reconstruction_config.get("use_temporal_morphology_reconstruction", False)
         )
-        if use_temporal_morphology and temporal_probability_result is not None:
+        if use_temporal_morphology and temporal_awei_result is not None:
             reconstruction_result = _build_temporal_morphology_reconstruction_candidate(
-                temporal_probability_result
+                temporal_awei_result
             )
             results[reconstruction_result["method"]] = reconstruction_result
         else:
@@ -3051,7 +3134,7 @@ def run_method_suite(
                 location = infer_scene_location(scene_inputs["profile"])
             resolved_dem_path = dem_path or scene_inputs.get("dem_path")
             needs_dem = float(reconstruction_config.get("dem_weight", 0.3)) > 0.0
-            water_mask = np.asarray(scene_inputs["prob"], dtype=np.float32) >= 0.5
+            water_mask = np.asarray(scene_inputs["water_score"], dtype=np.float32) >= 0.5
             gap_info = detect_shoreline_gap_regions(
                 water_mask=water_mask,
                 clear_mask=scene_inputs["clear_mask"],
@@ -3069,11 +3152,11 @@ def run_method_suite(
                 dem_path=str(resolved_dem_path) if resolved_dem_path is not None else None,
                 reconstruction_config=reconstruction_config,
                 shoreline_config={"level": 0.5, "upsample": upsample},
-                fallback_result=probability_result,
-                source_field=probability_result.get("display_field", scene_inputs["prob"]),
-                method_name="water_probability_reconstructed",
-                display_label="Reconstructed Water Probability Map",
-                title_prefix="Reconstructed Water Probability Workflow",
+                fallback_result=awei_result,
+                source_field=awei_result.get("display_field", scene_inputs["water_score"]),
+                method_name="awei_reconstructed",
+                display_label="Reconstructed AWEI_sh Water Score Map",
+                title_prefix="Reconstructed AWEI_sh Water-Index Workflow",
             )
             results[reconstruction_result["method"]] = reconstruction_result
             results = _apply_temporal_reference_guide(
@@ -3102,15 +3185,15 @@ def run_method_suite(
                 scene_inputs=scene_inputs,
                 shoreline_refinement_config=refinement_config,
             )
-        if "water_probability_temporal" in results:
-            results["water_probability_temporal"] = _regularize_cloud_artifacts_with_clear_guard(
-                results["water_probability_temporal"],
+        if "awei_temporal" in results:
+            results["awei_temporal"] = _regularize_cloud_artifacts_with_clear_guard(
+                results["awei_temporal"],
                 scene_inputs,
                 temporal_reference_result,
                 shoreline_refinement_config=refinement_config,
             )
             temporal_cleanup_candidate = _regularize_cloud_backfilled_shorelines(
-                results["water_probability_temporal"],
+                results["awei_temporal"],
                 scene_inputs,
                 cloud_buffer_px=6,
                 min_run_points=5,
@@ -3118,22 +3201,22 @@ def run_method_suite(
                 simplify_tolerance_px=0.9,
                 smoothing_sigma=1.8,
             )
-            results["water_probability_temporal"] = _accept_candidate_by_reference_shape(
-                results["water_probability_temporal"],
+            results["awei_temporal"] = _accept_candidate_by_reference_shape(
+                results["awei_temporal"],
                 temporal_cleanup_candidate,
                 scene_inputs,
                 temporal_reference_result,
                 cloud_buffer_px=8,
                 max_mae_increase_px=0.35,
             )
-        if "water_probability_reconstructed" in results:
+        if "awei_reconstructed" in results:
             fast_morphology_reconstruction = (
-                results["water_probability_reconstructed"].get("reconstruction_mode")
+                results["awei_reconstructed"].get("reconstruction_mode")
                 == "temporal_morphology"
             )
             if fast_morphology_reconstruction:
-                results["water_probability_reconstructed"] = _regularize_high_elevation_temporal_shoreline(
-                    results["water_probability_reconstructed"],
+                results["awei_reconstructed"] = _regularize_high_elevation_temporal_shoreline(
+                    results["awei_reconstructed"],
                     scene_inputs,
                 )
             else:
@@ -3157,6 +3240,13 @@ def run_method_suite(
                     **DEFAULT_TEMPORAL_REFERENCE_CONFIG["post_preservation_guide"],
                 )
 
+    for method_name in list(results.keys()):
+        results[method_name] = _apply_land_boundary_guard(
+            results[method_name],
+            scene_inputs,
+            shoreline_refinement_config=refinement_config,
+        )
+
     return results
 
 
@@ -3168,13 +3258,13 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
             output_rgb,
             output_rgb,
             result["shorelines"],
-            prob=result["display_field"],
+            water_score=result["display_field"],
             masks={"clear": scene_inputs["clear_mask"], "land": scene_inputs["land_mask"]},
             title="Shoreline overlay",
             save_path=outputs["overview"],
-            prob_label=result["display_label"],
-            prob_vmin=result["display_range"][0],
-            prob_vmax=result["display_range"][1],
+            water_score_label=result["display_label"],
+            water_score_vmin=result["display_range"][0],
+            water_score_vmax=result["display_range"][1],
         )
     except Exception as e:
         import logging
@@ -3236,6 +3326,17 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
         "artifact_stem": file_stem or result["method"],
         "display_label": result.get("display_label"),
         "title": result.get("title"),
+        "water_index_name": result.get("water_index_name", scene_inputs.get("water_index_name")),
+        "water_index_threshold": result.get(
+            "water_index_threshold",
+            scene_inputs.get("water_index_threshold"),
+        ),
+        "water_index_config": scene_inputs.get("water_index_config"),
+        "water_index_stats": (
+            _summarize_ndarray(scene_inputs["awei"])
+            if scene_inputs.get("awei") is not None
+            else None
+        ),
         "reconstruction": result.get("reconstruction"),
         "reconstruction_applied": result.get("reconstruction_applied"),
         "reconstruction_mode": result.get("reconstruction_mode"),
@@ -3255,4 +3356,14 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
     }
     metadata_payload = _to_compact_jsonable(metadata_payload)
     _write_json(outputs["metadata"], metadata_payload)
+    try:
+        save_shoreline(
+            result.get("shorelines", []),
+            scene_inputs["profile"],
+            outputs["vector_geojson"],
+        )
+    except Exception as e:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.warning("Failed to save shoreline GeoJSON %s: %s", outputs["vector_geojson"], e)
     return outputs

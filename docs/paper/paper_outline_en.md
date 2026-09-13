@@ -10,6 +10,8 @@ This document is a manuscript-ready outline, not a claim that the study is compl
 
 Remove these labels only after the corresponding evidence has been generated and archived. In particular, shoreline continuity and tidal-shift magnitude must not be described as positional accuracy. The current repository does not contain an independent surveyed shoreline, so bias, MAE, and RMSE remain unavailable.
 
+The current `data/output` run and four archived `data/output_awei_target_*` snapshots are AWEI_sh runs. Their continuity and tidal-shift values are workflow diagnostics; they must not be relabeled as positional accuracy without an independent survey benchmark.
+
 ## Candidate titles
 
 **Method-focused title for the present code base**
@@ -26,9 +28,9 @@ Tide-Normalized Shoreline Monitoring in Da Nang
 
 ## Draft abstract
 
-Frequent satellite observations can support coastal management, but cloud obstruction, instantaneous water levels, uncertain foreshore slope, and fragmented land-water contours complicate the interpretation of satellite-derived shorelines. We present a Sentinel-2 Level-2A workflow that combines an MNDWI-led continuous water-probability field, cloud and nodata masking, coastal-topology constraints, a temporally adjacent reference shoreline, and DEM-supported tidal normalization. Unlike direct substitution from a reference image, the reference shoreline is first shifted to the target acquisition water level and is then used only to supplement missing or cloud-influenced target sections subject to geometric and observational safeguards. The selected shoreline is subsequently normalized to a common vertical datum using per-vertex local normals and robust local slopes.
+Frequent satellite observations can support coastal management, but cloud obstruction, instantaneous water levels, uncertain foreshore slope, and fragmented land-water contours complicate the interpretation of satellite-derived shorelines. We present a Sentinel-2 Level-2A workflow that combines a shadow-resistant AWEI_sh water-index field, a bounded score for existing contour interfaces, cloud and nodata masking, coastal-topology constraints, a temporally adjacent reference shoreline, and DEM-supported tidal normalization. Unlike direct substitution from a reference image, the reference shoreline is first shifted to the target acquisition water level and is then used only to supplement missing or cloud-influenced target sections subject to geometric and observational safeguards. The selected shoreline is subsequently normalized to a common vertical datum using per-vertex local normals and robust local slopes.
 
-In the current Da Nang demonstration, the probability-only candidate contained 14 shoreline segments, whereas the temporal-guided output contained one segment. The modeled target and reference water levels were 1.052 and 0.618 m, respectively. Reference-to-target normalization produced mean and maximum horizontal shifts of 17.08 and 43.32 m, while final normalization to the configured 0 m datum produced mean and maximum shifts of 24.70 and 105.17 m. These values quantify correction magnitude rather than positional accuracy because the water-level source was model-based and no independent co-temporal survey was available. **[TO RUN: add standardized transect validation and confidence intervals.]** The workflow provides a traceable foundation for repeated shoreline monitoring, but operational use requires local tide-gauge data, survey-based validation, wave-setup evaluation, multi-date change analysis, and explicit linkage to exposed population and assets.
+Across four archived AWEI_sh target dates (2026-03-17, 2026-03-22, 2026-04-16, and 2026-05-06), the AWEI_sh-only candidates contained 12--19 segments, whereas the temporal-guided selector produced one segment in every case. Modeled target--reference water-level differences ranged from 0.018 to 0.149 m. Final mean and maximum horizontal correction diagnostics ranged from 17.83--21.76 m and 77.45--105.17 m, respectively. These values quantify workflow behavior and correction magnitude rather than positional accuracy because the water-level source was model-based and no independent co-temporal survey was available. The workflow provides a traceable foundation for repeated shoreline monitoring, but operational use requires local tide-gauge data, survey-based validation, wave-setup evaluation, multi-date change analysis, and explicit linkage to exposed population and assets.
 
 **Keywords:** Sentinel-2; shoreline extraction; temporal gap filling; tidal correction; coastal monitoring; uncertainty; Da Nang
 
@@ -36,14 +38,14 @@ In the current Da Nang demonstration, the probability-only candidate contained 1
 
 1. Does tide-normalized temporal morphology guidance reduce cloud-related shoreline fragmentation without degrading agreement with clear-pixel observations?
 2. How much apparent shoreline displacement is introduced by water-level normalization, and how sensitive is it to water-level and beach-slope uncertainty?
-3. How does the full workflow compare with NDWI-Otsu, MNDWI-Otsu, AWEI-Otsu, and the probability-only ablation under identical scenes and validation data?
+3. How does the full workflow compare with NDWI-Otsu, MNDWI-Otsu, AWEI-Otsu, and the AWEI_sh-only ablation under identical scenes and validation data?
 4. After a multi-date extension, which coastal segments combine persistent retreat, high exposure, and sufficient evidence confidence to justify operational priority?
 
 ## Claimed contributions
 
 Only the first three contributions are supported by the present implementation. The fourth requires the proposed application extension.
 
-1. A continuous MNDWI-led water-probability representation with NIR, SWIR, cloud, topology, and high-terrain controls.
+1. A shadow-resistant AWEI_sh water-index representation using blue, green, NIR, SWIR1, and SWIR2, with a bounded compatibility score for the existing contour/reconstruction interfaces and high-terrain controls.
 2. A cloud-gap completion strategy that normalizes the temporal reference shoreline to the target water level before using its morphology.
 3. Per-vertex common-datum correction using local shoreline normals, robust DEM slope windows, geometric safeguards, and traceable metadata.
 4. **[PROPOSED]** An operational coastal-priority layer that separates physical shoreline hazard, human/asset exposure, vulnerability, and evidence confidence.
@@ -80,7 +82,7 @@ The immediate objective is to evaluate whether a tide-normalized temporal guide 
 
 The hypotheses are:
 
-- H1: temporal guidance reduces shoreline fragmentation and increases transect coverage relative to the probability-only candidate.
+- H1: temporal guidance reduces shoreline fragmentation and increases transect coverage relative to the AWEI_sh-only candidate.
 - H2: normalizing the reference shoreline before supplementation reduces systematic cross-shore disagreement caused by different acquisition water levels.
 - H3: improvements in continuity do not necessarily imply lower positional error; independent surveyed validation is required.
 - H4: operational priorities differ from physical retreat hotspots after population and asset exposure are incorporated.
@@ -113,15 +115,15 @@ This stratification is important because the waterline proxy, foreshore slope, w
 
 ## 2.2 Sentinel-2 imagery
 
-The current demonstration uses the target scene `S2C_48PZC_20260322_0_L2A`, acquired on 22 March 2026, and the reference scene `S2B_48PZC_20260526_0_L2A`, acquired on 26 May 2026. The target scene cloud-cover metadata was 18.687%, and the AOI clear fraction reported by the loader was approximately 82.0%. The reference clear fraction in the final metadata was approximately 98.25%.
+The paper evidence uses four archived target acquisitions: `S2B_48PZC_20260317_0_L2A`, `S2C_48PZC_20260322_0_L2A`, `S2B_48PZC_20260416_0_L2A`, and `S2B_48PZC_20260506_0_L2A`. All four use the common reference scene `S2C_48PZC_20260302_0_L2A`, with an approximately 99.68% reference AOI clear fraction. Target scene cloud-cover metadata ranges from 14.8% to 25.7%, and loaded target AOI clear fraction ranges from 63.8% to 90.9%.
 
-The pipeline accesses cloud-optimized GeoTIFF assets through a STAC API. It uses B02 (blue), B03 (green), B04 (red), B08 (near infrared), B11 (shortwave infrared), and the Scene Classification Layer. All inputs are cropped and aligned to a common 10 m target grid. B11 and SCL are resampled with methods appropriate to continuous reflectance and categorical masks, respectively.
+The pipeline accesses cloud-optimized GeoTIFF assets through a STAC API. It uses B02 (blue), B03 (green), B04 (red), B08 (near infrared), B11 (SWIR1), B12 (SWIR2), and the Scene Classification Layer. All inputs are cropped and aligned to a common 10 m target grid. B11, B12, and SCL are resampled with methods appropriate to continuous reflectance and categorical masks, respectively.
 
-**[TO RUN for the empirical paper]** Build a multi-date collection rather than selecting one target-reference pair. Predefine inclusion rules based on AOI clear fraction, water-level range, sun glint, acquisition geometry, and minimum alongshore coverage. Archive both accepted and rejected scene lists to prevent selection bias.
+**[TO RUN for the empirical paper]** Extend the four-case archive into a larger multi-date collection rather than treating these four target-reference demonstrations as a trend sample. Predefine inclusion rules based on AOI clear fraction, water-level range, sun glint, acquisition geometry, and minimum alongshore coverage. Archive both accepted and rejected scene lists to prevent selection bias.
 
 ## 2.3 Topography, tide, waves, and auxiliary data
 
-The current run uses a cached Copernicus DEM GLO-30 product aligned to the Sentinel-2 grid. It supports a high-elevation/steep-terrain probability penalty and provides local slope information for tidal displacement. Because a global DEM may not resolve the intertidal profile or coastal structures, the resulting slope should be treated as a prior until compared with beach profiles, LiDAR, UAV photogrammetry, or RTK-GNSS observations.
+The current run uses a cached Copernicus DEM GLO-30 product aligned to the Sentinel-2 grid. It supports a high-elevation/steep-terrain score penalty and provides local slope information for tidal displacement. Because a global DEM may not resolve the intertidal profile or coastal structures, the resulting slope should be treated as a prior until compared with beach profiles, LiDAR, UAV photogrammetry, or RTK-GNSS observations.
 
 Water levels and sea-state diagnostics were obtained from Open-Meteo Marine in the current run. The metadata labels the source quality as `medium` and the reference datum as `global_mean_sea_level`. This source is suitable for workflow screening but should not be the sole basis for absolute coastal-change claims. The preferred hierarchy for publication is local tide-gauge observations with a documented datum, a validated regional or global tide model, and only then a generic marine API or harmonic fallback.
 
@@ -160,7 +162,7 @@ All spectral bands are read as reflectance-compatible arrays, cropped to the AOI
 
 Document the resampling algorithm used for each band, the reflectance scaling, the target affine transform, and any scene co-registration. **[TO ADD]** Quantify inter-scene registration error using stable control features or an image-registration procedure, since apparent shoreline change can otherwise inherit sensor misalignment.
 
-## 3.3 Spectral indices and continuous water probability
+## 3.3 Spectral indices and bounded AWEI water score
 
 The normalized difference water index and modified normalized difference water index are
 
@@ -172,25 +174,31 @@ $$
 MNDWI = \frac{\rho_{green}-\rho_{SWIR}}{\rho_{green}+\rho_{SWIR}}.
 $$
 
-The implemented model uses MNDWI as the primary evidence when available and NDWI as a backward-compatible fallback. The uncalibrated water logit is
+The production model uses the shadow-resistant AWEI variant
 
 $$
-z = 12\,MNDWI - 0.5 - 1.5\rho_{NIR} - 1.0\rho_{SWIR} - \Pi_{terrain},
+AWEI_{sh} = \rho_{blue} + 2.5\rho_{green} - 1.5(\rho_{NIR}+\rho_{SWIR1}) - 0.25\rho_{SWIR2}.
 $$
 
-and the continuous field is
+The decision threshold is $AWEI_{sh}=0$. The implementation maps the index to a bounded compatibility score for downstream interfaces that require a [0,1] field:
 
 $$
-p(water)=\frac{1}{1+e^{-z}}.
+z = 12(AWEI_{sh} - 0.0) - \Pi_{terrain},
 $$
 
-The terrain penalty is applied only where both elevation and slope exceed configured coastal thresholds. This suppresses water-like mountain shadows without penalizing low-elevation beaches. The current configuration uses a weight of 0.5, a slope threshold of 18 degrees, an elevation threshold of 8 m, and a maximum logit penalty of 4.
+and the bounded compatibility score is
 
-The term “probability” should be used cautiously: the sigmoid maps a hand-specified score into [0,1], but the field is not calibrated against probabilistic labels. Report calibration only if Brier score, reliability curves, or an equivalent procedure is added.
+$$
+S_{AWEI}=\frac{1}{1+e^{-z}}.
+$$
+
+The terrain penalty is applied only where both elevation and slope exceed configured coastal thresholds. This suppresses water-like mountain shadows without penalizing low-elevation beaches. The current configuration uses a weight of 0.5, a slope threshold of 18 degrees, an elevation threshold of 8 m, and a maximum logit penalty of 4. Before the terrain penalty, score 0.5 is exactly equivalent to the AWEI_sh threshold of zero. NDWI and MNDWI remain available as comparison baselines, not as the production core.
+
+The bounded score should be described as AWEI evidence, not as calibrated probability: the sigmoid maps a hand-specified index score into [0,1] without probabilistic labels. Report calibration only if Brier score, reliability curves, or an equivalent procedure is added.
 
 ## 3.4 Topology-constrained shoreline extraction
 
-The pipeline thresholds the water-probability field at 0.5, applies morphological cleanup, retains the coastal water domain, suppresses unsupported inland branches, and extracts sub-pixel contours after threefold upsampling. Cloud-influenced vertices can be excluded or retained only when the selected workflow permits controlled completion. Short, isolated, or unsupported components are filtered before geometric refinement.
+The pipeline thresholds the bounded AWEI_sh score at 0.5, applies morphological cleanup, retains the coastal water domain, suppresses unsupported inland branches, and extracts sub-pixel contours after threefold upsampling. Cloud-influenced vertices can be excluded or retained only when the selected workflow permits controlled completion. Short, isolated, or unsupported components are filtered before geometric refinement.
 
 The sub-pixel contour is a geometric interpolation of the image-derived field; it does not create new observational information beyond the native sensor resolution. State this limitation explicitly.
 
@@ -202,7 +210,7 @@ Temporal supplementation is restricted by missing-distance thresholds, endpoint 
 
 An ablation must evaluate at least:
 
-1. probability-only shoreline;
+1. AWEI_sh-only shoreline;
 2. temporal guide without water-level normalization;
 3. tide-normalized temporal guide;
 4. tide-normalized guide plus final geometry safeguards.
@@ -278,7 +286,7 @@ Pre-register the following tests:
 - local tide gauge versus FES/pyTMD versus screening marine API;
 - constant slope versus DEM-local slope versus surveyed profiles;
 - tide-only versus tide-plus-wave-setup correction;
-- NDWI, MNDWI, AWEI, probability-only, and the full pipeline;
+- NDWI, MNDWI, AWEI, AWEI_sh-only, and the full pipeline;
 - alternative reference dates and leave-one-reference-out tests;
 - 100, 300, and 500 m exposure/accessibility neighborhoods;
 - sensitivity of priority rankings to hazard, exposure, vulnerability, and confidence weights.
@@ -293,27 +301,25 @@ This section deliberately merges the requested Results and Discussion chapters. 
 
 ## 4.1 Current map products
 
-The current run produced an RGB input, clear/cloud and land-support diagnostics, a temporal-guided water-probability field, a probability-only candidate, a selected shoreline, and before/after tidal-correction overlays. Figure 3 assembles representative outputs.
+The four archived AWEI_sh runs each produced an RGB input, clear/cloud and land-support diagnostics, a temporal-guided AWEI_sh score field, an AWEI_sh-only candidate, a selected shoreline, and before/after tidal-correction overlays. Figure 3 pairs the scene-specific AWEI_sh-only and selected outputs for all four target dates.
 
-![Figure 3. Representative current-run outputs.](figures/fig03_representative_outputs.png)
+![Figure 3. Four-case processing outputs.](figures/fig03_representative_outputs.png)
 
 The selected line follows the main coastal and island boundaries across the AOI, including cloud-influenced areas. Visual continuity alone does not establish that all supplements correspond to the target-date waterline. Report zoomed examples from at least one sandy beach, one engineered shore, one rocky headland, and one cloud gap, paired with surveyed or manually reviewed evidence.
 
 ## 4.2 Candidate selection and fragmentation
 
-In the latest stored metadata, the probability-only candidate has 14 segments and the selected temporal-guided candidate has one segment. The selection rule chose `water_probability_temporal` because the target shoreline was completed using the tide-normalized temporal reference guide. Nine cloud-influenced detours were corrected during reference-based regularization, and the final reference-shape guard rejected an alternative candidate that drifted excessively from the phase-2 reference.
+Across the four archived AWEI_sh cases, the score-only candidate has 12--19 segments and the selected temporal-guided candidate has one segment in every case. These counts are continuity diagnostics and must not be presented as AWEI_sh positional accuracy. The final reference-shape guard rejects candidates that drift excessively from the phase-2 reference, while clear-observation anchors and the land-boundary guard constrain the selected line.
 
 This is evidence that the workflow changes topology and continuity, not evidence that error decreased. The key test is whether transect coverage improves while bias and MAE remain stable or decrease in independently observed clear and cloudy zones.
 
-![Figure 4. Method and tidal-normalization diagnostics.](figures/fig04_method_and_tide_comparison.png)
+![Figure 4. Four-case method and tidal-normalization diagnostics.](figures/fig04_method_and_tide_comparison.png)
 
 ## 4.3 Water-level normalization diagnostics
 
-The modeled target water level was 1.0517 m and the reference level was 0.6185 m, an absolute difference of 0.4332 m. Normalizing the reference shoreline to the target level shifted 10,450 vertices and skipped 9,684; the mean and maximum horizontal shifts were 17.08 and 43.32 m. No vertices were clipped by the configured maximum-shift rule.
+Across the four cases, the modeled target--reference water-level difference ranged from 0.018 to 0.149 m. Reference normalization produced mean shifts of 0.42--3.44 m and maximum shifts of 1.82--14.95 m. The final common-datum step produced mean shifts of 17.83--21.76 m and maximum shifts of 77.45--105.17 m, with no clipped vertices in the archived runs. The range is physically plausible under the inverse slope relationship: the same vertical water-level offset produces a much larger horizontal displacement on a low-gradient surface. However, a global DEM and model water level can amplify uncertainty in exactly these areas.
 
-The final common-datum step shifted 12,301 vertices and skipped 9,400. Mean and maximum shifts were 24.70 and 105.17 m, and no vertices were clipped. The large range is physically plausible under the inverse slope relationship: the same vertical water-level offset produces a much larger horizontal displacement on a low-gradient surface. However, a global DEM and model water level can amplify errors in exactly these areas.
-
-![Figure 5. Analytical tidal sensitivity and uncertainty priorities.](figures/fig05_tidal_sensitivity_and_uncertainty.png)
+![Figure 5. Tidal sensitivity with four-case execution audit.](figures/fig05_tidal_sensitivity_and_uncertainty.png)
 
 Interpret the shift distribution spatially. Add alongshore plots of local slope, applied shift, skipped vertices, tide-source quality, and shoreline class. Extremely large shifts should trigger a review flag even if they remain below the global cap.
 
@@ -321,7 +327,7 @@ Interpret the shift distribution spatially. Add alongshore plots of local slope,
 
 Insert [Table 3](tables/table03_current_run_results.md) for current diagnostics, then replace the placeholder block below after validation.
 
-> **Required result block:** Across $N$ co-temporal validation dates and $M$ independent transects, the full workflow achieved bias = **[TBD]** m, MAE = **[TBD]** m, RMSE = **[TBD]** m, and valid-transect coverage = **[TBD]**%. Relative to probability-only extraction, tide-normalized temporal guidance changed MAE by **[TBD]** m and coverage by **[TBD]** percentage points. Effects were strongest in **[TBD coastal class]** and weakest in **[TBD coastal class]**.
+> **Required result block:** Across $N$ co-temporal validation dates and $M$ independent transects, the full workflow achieved bias = **[TBD]** m, MAE = **[TBD]** m, RMSE = **[TBD]** m, and valid-transect coverage = **[TBD]**%. Relative to AWEI_sh-only extraction, tide-normalized temporal guidance changed MAE by **[TBD]** m and coverage by **[TBD]** percentage points. Effects were strongest in **[TBD coastal class]** and weakest in **[TBD coastal class]**.
 
 Populate [Table 4](tables/table04_comparison_protocol.md) only with methods run on identical data. Report effect sizes and confidence intervals, not just p-values. If CoastSat cannot be executed on the same scenes, discuss it as contextual literature rather than placing unrelated published errors next to the current method.
 
@@ -369,7 +375,7 @@ The spectral and geometric workflow is potentially transferable to other optical
 
 The current evidence has six major limitations:
 
-1. one stored target-reference demonstration is insufficient for trend or generalization claims;
+1. four target-reference demonstrations share one reference date and are insufficient for trend or generalization claims;
 2. no independent surveyed shoreline is available;
 3. the water-level source is model-based and marked medium quality;
 4. the global DEM may not represent intertidal slopes or structures;
@@ -384,7 +390,7 @@ These limitations determine the upgrade order in the accompanying application pl
 
 ## 5.1 Draft conclusion supported by current evidence
 
-This study presents a traceable Sentinel-2 shoreline workflow that combines continuous spectral water evidence, cloud-aware topology, tide-normalized temporal morphology guidance, robust DEM-supported horizontal correction, and explicit diagnostic metadata. In the current Da Nang demonstration, temporal guidance reduced the selected shoreline representation from 14 segments to one, while modeled water-level correction produced spatially variable horizontal displacements up to 105.17 m. The magnitude of these shifts shows that instantaneous water level and local slope cannot be ignored when comparing satellite waterlines.
+This study presents a traceable Sentinel-2 shoreline workflow that combines AWEI_sh water evidence, cloud-aware topology, tide-normalized temporal morphology guidance, robust DEM-supported horizontal correction, and explicit diagnostic metadata. Across four archived Da Nang target cases, temporal guidance produced one selected segment while AWEI_sh-only fragmentation varied from 12 to 19 segments. Modeled water-level correction produced spatially variable horizontal displacements up to 105.17 m. The magnitude of these shifts shows that instantaneous water level and local slope cannot be ignored when comparing satellite waterlines.
 
 The current results demonstrate workflow behavior, not absolute positional accuracy. Independent co-temporal shoreline surveys, datum-controlled water levels, standardized baseline comparisons, multi-date testing, and propagated uncertainty are required before the method can support empirical accuracy or shoreline-trend claims.
 
@@ -406,21 +412,22 @@ Priority developments are local gauge and survey ingestion, benchmark automation
 | Figure 2 | Implemented workflow plus required evaluation branch | Rendered | Section III |
 | Table 1 | Data inventory and sensor specifications | Generated | Section II |
 | Table 2 | Method parameters and configuration | Generated | Section III |
-| Figure 3 | Representative RGB, probability, initial, and final shoreline maps | Rendered | Section IV.1 |
+| Figure 3 | Four-case AWEI_sh-only versus temporal-guided shoreline output pairs | Rendered | Section IV.1 |
 | Table 3 | Current diagnostics and missing independent metrics | Generated | Section IV.2-4 |
-| Figure 4 | Spatial method comparison, fragmentation, and correction diagnostics | Rendered | Section IV.2-3 |
-| Figure 5 | Tide/slope sensitivity and positional-error implications | Rendered | Section IV.3 |
+| Figure 4 | Four-case fragmentation, tide levels, correction magnitudes, and audit table | Rendered | Section IV.2-3 |
+| Figure 5 | Tide/slope sensitivity, four-case tide audit, and correction signatures | Rendered | Section IV.3 |
 | Table 4 | Standardized baseline and literature-comparison protocol | Generated; numeric experiment pending | Section IV.4 |
 | Figure 6 | Proposed hazard-exposure-priority framework | Rendered as proposed concept | Section IV.6 |
-| Future Figure 7 | Validated error distributions and ablation by coastal class | TO RUN | Section IV.4 |
-| Future Figure 8 | Multi-date change rate, uncertainty, and representative time series | PROPOSED | Section IV.5 |
-| Future Figure 9 | Population/asset exposure and intervention scenarios | PROPOSED | Section IV.6 |
+| Figure 7 | Four independent final AWEI_sh outputs and reproducibility evidence | Rendered | Section IV.2 |
+| Future Figure 8 | Validated error distributions and ablation by coastal class | TO RUN | Section IV.4 |
+| Future Figure 9 | Multi-date change rate, uncertainty, and representative time series | PROPOSED | Section IV.5 |
+| Future Figure 10 | Population/asset exposure and intervention scenarios | PROPOSED | Section IV.6 |
 
 # Minimum submission gates
 
 - [ ] At least one independent, datum-matched validation source is available.
 - [ ] Bias, MAE, RMSE, coverage, and confidence intervals are reported by coastal class.
-- [ ] NDWI, MNDWI, AWEI, probability-only, and full-pipeline comparisons use identical inputs.
+- [ ] NDWI, MNDWI, AWEI, AWEI_sh-only, and full-pipeline comparisons use identical inputs.
 - [ ] Temporal-reference leakage is excluded through date-level separation and leave-one-reference-out testing.
 - [ ] Tide-source and slope sensitivity are quantified; wave setup is tested rather than assumed.
 - [ ] At least one multi-date period supports any erosion/accretion statement.

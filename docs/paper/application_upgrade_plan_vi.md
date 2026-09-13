@@ -2,7 +2,7 @@
 
 ## Kết luận ngắn
 
-Source hiện tại đủ để viết một bài theo hướng **mô tả và chứng minh hành vi của quy trình**, nhưng **chưa đủ để viết bài thực nghiệm khẳng định độ chính xác hoặc biến động đường bờ**. Điểm mạnh là pipeline đã có xác suất nước, lọc mây, đường tham chiếu thời gian, chuẩn hóa thủy triều, DEM, các safeguard hình học và metadata khá chi tiết. Khoảng thiếu quyết định là dữ liệu kiểm chứng độc lập, chuỗi nhiều thời điểm, baseline được chạy thống nhất, mô hình bất định và lớp ứng dụng cho dân cư/tài sản.
+Source hiện tại đủ để viết một bài theo hướng **mô tả và chứng minh hành vi của quy trình**, nhưng **chưa đủ để viết bài thực nghiệm khẳng định độ chính xác hoặc biến động đường bờ**. Điểm mạnh là pipeline đã có lõi AWEI_sh, lọc mây, đường tham chiếu thời gian, chuẩn hóa thủy triều, DEM, các safeguard hình học và metadata khá chi tiết. Khoảng thiếu quyết định là dữ liệu kiểm chứng độc lập, chuỗi nhiều thời điểm, baseline được chạy thống nhất, mô hình bất định và lớp ứng dụng cho dân cư/tài sản.
 
 Hướng nâng cấp nên chọn là:
 
@@ -16,7 +16,7 @@ Hướng nâng cấp nên chọn là:
 
 - Tải Sentinel-2 L2A từ STAC/COG và đưa về cùng AOI, grid, CRS.
 - Tạo NDWI, MNDWI và trường điểm liên tục qua hàm sigmoid.
-- Dùng MNDWI làm lõi, NIR/SWIR làm bằng chứng ức chế và DEM để giảm nhầm bóng núi.
+- Dùng AWEI_sh làm lõi, sigmoid chỉ là biểu diễn evidence bounded cho interface contour, và DEM để giảm nhầm bóng núi.
 - Phân biệt mây/nodata với đất quan sát rõ, nhờ đó tránh coi vùng thiếu dữ liệu là đất.
 - Trích contour dưới pixel, lọc topology và hậu xử lý hình học.
 - Dùng ảnh tham chiếu rõ hơn để bổ sung khoảng khuyết nhưng có kiểm tra neo quan sát, mây, cầu nối, detour và reference-shape guard.
@@ -174,9 +174,9 @@ Ma trận tối thiểu:
 | B1 | NDWI-Otsu |
 | B2 | MNDWI-Otsu |
 | B3 | AWEI-Otsu |
-| A1 | probability-only |
-| A2 | probability + temporal guide, không chuẩn hóa reference tide |
-| A3 | probability + tide-normalized temporal guide |
+| A1 | AWEI_sh score-only |
+| A2 | AWEI_sh + temporal guide, không chuẩn hóa reference tide |
+| A3 | AWEI_sh + tide-normalized temporal guide |
 | A4 | A3 + final datum correction và safeguard đầy đủ |
 
 Metric: coverage, signed bias, median absolute error, MAE, RMSE, STD, within 10/20/30 m, segment count; bootstrap 95% CI theo ngày và transect.

@@ -6,10 +6,11 @@ from src.config.config import (
     DEFAULT_COMPARISON_CLOUD_EDGE_FILTER,
     DEFAULT_COMPARISON_MIN_SHORELINE_LENGTH_PX,
     DEFAULT_COMPARISON_PRUNE_SIGMA,
+    DEFAULT_MAX_SHORELINE_SEGMENTS,
     DEFAULT_UPSAMPLE,
-    DEFAULT_WATER_PROBABILITY_LEVEL,
+    DEFAULT_WATER_SCORE_LEVEL,
 )
-from src.preprocessing.masking import inpaint_cloudy_prob
+from src.preprocessing.masking import inpaint_cloudy_water_score
 from src.shoreline.levelset import extract_shoreline
 
 
@@ -21,22 +22,22 @@ def _valid_observation_mask(score_field, clear_mask, nodata_mask):
     )
 
 
-def _prepare_probability_field(scene_inputs, fill_masked=False):
-    prob = np.asarray(scene_inputs.get("prob_observed", scene_inputs["prob"]), dtype=np.float32).copy()
+def _prepare_water_score_field(scene_inputs, fill_masked=False):
+    water_score = np.asarray(scene_inputs.get("water_score_observed", scene_inputs["water_score"]), dtype=np.float32).copy()
     nodata_mask = np.asarray(
-        scene_inputs.get("nodata_mask", np.zeros_like(prob, dtype=bool)),
+        scene_inputs.get("nodata_mask", np.zeros_like(water_score, dtype=bool)),
         dtype=bool,
     )
     clear_mask = np.asarray(
-        scene_inputs.get("clear_mask", np.ones_like(prob, dtype=bool)),
+        scene_inputs.get("clear_mask", np.ones_like(water_score, dtype=bool)),
         dtype=bool,
     )
-    valid_mask = _valid_observation_mask(prob, clear_mask, nodata_mask)
-    prob[~valid_mask] = 0.0
+    valid_mask = _valid_observation_mask(water_score, clear_mask, nodata_mask)
+    water_score[~valid_mask] = 0.0
     if fill_masked and np.any(valid_mask):
-        prob = inpaint_cloudy_prob(prob, valid_mask)
-    prob[nodata_mask] = 0.0
-    return np.clip(prob, 0.0, 1.0).astype(np.float32)
+        water_score = inpaint_cloudy_water_score(water_score, valid_mask)
+    water_score[nodata_mask] = 0.0
+    return np.clip(water_score, 0.0, 1.0).astype(np.float32)
 
 
 def _build_exclusion_mask(scene_inputs, shape):
@@ -64,6 +65,15 @@ def _build_land_support_mask(scene_inputs, score_field, threshold):
         dtype=bool,
     ).copy()
     land_support |= valid_mask & (score_field < float(threshold))
+    awei_field = scene_inputs.get("awei_observed", scene_inputs.get("awei"))
+    if awei_field is not None:
+        awei_field = np.asarray(awei_field, dtype=np.float32)
+        awei_threshold = float(scene_inputs.get("water_index_threshold", 0.0))
+        land_support |= (
+            valid_mask
+            & np.isfinite(awei_field)
+            & (awei_field <= awei_threshold)
+        )
     land_support[nodata_mask] = False
     return land_support
 
@@ -137,48 +147,61 @@ def _filter_cloud_edge_noise(shorelines, exclusion_mask, config=None):
     }
 
 
-def run_probability_water_detection(
+def run_awei_water_detection(
     scene_inputs,
     upsample=DEFAULT_UPSAMPLE,
     *,
     exclude_masked_vertices=True,
 ):
-    prob = _prepare_probability_field(scene_inputs, fill_masked=False)
-    extraction_prob = _prepare_probability_field(scene_inputs, fill_masked=True)
+    water_score = _prepare_water_score_field(scene_inputs, fill_masked=False)
+    extraction_water_score = _prepare_water_score_field(scene_inputs, fill_masked=True)
     exclusion_mask = (
-        _build_exclusion_mask(scene_inputs, prob.shape)
+        _build_exclusion_mask(scene_inputs, water_score.shape)
         if exclude_masked_vertices
-        else np.zeros_like(prob, dtype=bool)
+        else np.zeros_like(water_score, dtype=bool)
     )
     shorelines = extract_shoreline(
-        extraction_prob,
+        extraction_water_score,
         land_mask=_build_land_support_mask(
             scene_inputs,
-            prob,
-            threshold=DEFAULT_WATER_PROBABILITY_LEVEL,
+            water_score,
+            threshold=DEFAULT_WATER_SCORE_LEVEL,
         ),
-        level=DEFAULT_WATER_PROBABILITY_LEVEL,
+        level=DEFAULT_WATER_SCORE_LEVEL,
         upsample=upsample,
+        max_segments=DEFAULT_MAX_SHORELINE_SEGMENTS,
         min_length=DEFAULT_COMPARISON_MIN_SHORELINE_LENGTH_PX,
         prune_sigma=DEFAULT_COMPARISON_PRUNE_SIGMA,
         exclusion_mask=exclusion_mask,
         exclusion_buffer_px=DEFAULT_CLOUD_EXCLUSION_BUFFER_PX,
     )
     shorelines, cloud_edge_filter = _filter_cloud_edge_noise(shorelines, exclusion_mask)
+    water_index_name = scene_inputs.get("water_index_name")
+    display_label = (
+        f"{water_index_name} Water Score Map"
+        if water_index_name
+        else "AWEI Water Score Map"
+    )
+    title = f"{water_index_name} Water-Index Workflow" if water_index_name else "AWEI Water-Index Workflow"
     return {
-        "method": "water_probability",
+        "method": "awei",
         "shorelines": shorelines,
-        "display_field": prob,
-        "display_label": "Water Probability Map",
+        "display_field": water_score,
+        "display_label": display_label,
         "display_range": (0.0, 1.0),
-        "title": "Water Probability Workflow",
+        "title": title,
+        "water_index_name": water_index_name or "AWEI_sh",
+        "water_index_threshold": scene_inputs.get(
+            "water_index_threshold",
+            DEFAULT_WATER_SCORE_LEVEL,
+        ),
         "postprocess": {
             "cloud_exclusion": _cloud_exclusion_metadata(
                 exclusion_mask,
                 vertex_exclusion_enabled=exclude_masked_vertices,
             ),
             "topology_fill": {
-                "applied": bool(np.any(_build_exclusion_mask(scene_inputs, prob.shape))),
+                "applied": bool(np.any(_build_exclusion_mask(scene_inputs, water_score.shape))),
                 "purpose": (
                     "nearest-clear fill preserves contour topology before shoreline extraction; "
                     "vertex exclusion over masked pixels is configurable per workflow"

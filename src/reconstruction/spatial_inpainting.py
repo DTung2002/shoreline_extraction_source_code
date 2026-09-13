@@ -225,33 +225,33 @@ def create_inpainting_mask(cloud_mask, dilation_radius=3):
     return expanded
 
 
-def inpaint_water_probability(
-    prob_map,
+def inpaint_water_score(
+    water_score_map,
     cloud_mask,
     water_mask,
     clear_shoreline_dist=10,
     honor_reconstructed_mask=False,
 ):
     """
-    Specialized inpainting for water probability maps.
+    Specialized inpainting for water water_score maps.
     
     This method uses spatial context from the water mask and
-    shoreline position to create a more realistic probability
+    shoreline position to create a more realistic water_score
     field in cloud-covered areas.
     
     Parameters
     ----------
-    prob_map : np.ndarray
-        Water probability map (0-1).
+    water_score_map : np.ndarray
+        Water water_score map (0-1).
     cloud_mask : np.ndarray, bool
         Cloud mask where True indicates cloud pixels.
     water_mask : np.ndarray, bool
         Binary water mask from clear areas. When ``honor_reconstructed_mask``
         is True, this is treated as a reconstructed water/land label map whose
-        labels inside ``cloud_mask`` should be used to shape the probability
+        labels inside ``cloud_mask`` should be used to shape the water_score
         field.
     clear_shoreline_dist : int, optional
-        Distance from clear shoreline to use for probability estimation.
+        Distance from clear shoreline to use for water_score estimation.
     honor_reconstructed_mask : bool, optional
         Use the supplied water/land labels inside cloud pixels instead of only
         looking at clear-neighbor context. This is intended for the cloud
@@ -261,26 +261,26 @@ def inpaint_water_probability(
     Returns
     -------
     np.ndarray
-        Inpainted probability map.
+        Inpainted water_score map.
     """
-    prob_map = np.asarray(prob_map, dtype=np.float32)
+    water_score_map = np.asarray(water_score_map, dtype=np.float32)
     cloud_mask = np.asarray(cloud_mask, dtype=bool)
     water_mask = np.asarray(water_mask, dtype=bool)
     
     if not np.any(cloud_mask):
-        return prob_map.copy()
+        return water_score_map.copy()
     
-    result = prob_map.copy()
+    result = water_score_map.copy()
 
     # Strategy:
-    # 1. Near water support -> high probability
-    # 2. Near land support -> low probability
+    # 1. Near water support -> high water_score
+    # 2. Near land support -> low water_score
     # 3. Far from both -> use the same distance ratio formulation
     #
     # For normal inpainting the support is limited to clear pixels. After
     # reconstruction, the cloud-zone labels are no longer unknown: the geometry
     # engine has split them into water/land. Trust those labels so the extracted
-    # probability contour follows the reconstructed shoreline through clouds.
+    # water_score contour follows the reconstructed shoreline through clouds.
     if honor_reconstructed_mask:
         water_support = water_mask
         land_support = ~water_mask
@@ -296,8 +296,8 @@ def inpaint_water_probability(
     total_distance = dist_to_water + dist_to_land
     valid = cloud_mask & (total_distance > 0)
     if np.any(valid):
-        estimated_prob = np.clip(dist_to_land / np.maximum(total_distance, 1e-6), 0.1, 0.9)
-        result[valid] = estimated_prob[valid]
+        estimated_score = np.clip(dist_to_land / np.maximum(total_distance, 1e-6), 0.1, 0.9)
+        result[valid] = estimated_score[valid]
 
     return result
 

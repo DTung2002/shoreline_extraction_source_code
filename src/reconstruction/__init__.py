@@ -51,7 +51,7 @@ from src.reconstruction.tide import (
 )
 from src.reconstruction.spatial_inpainting import (
     inpaint_spectral,
-    inpaint_water_probability,
+    inpaint_water_score,
     fill_cloud_gaps_in_mask,
 )
 from src.reconstruction.confidence import (
@@ -98,7 +98,7 @@ __all__ = [
     "get_water_level_for_shoreline",
     # Spatial inpainting
     "inpaint_spectral",
-    "inpaint_water_probability",
+    "inpaint_water_score",
     "fill_cloud_gaps_in_mask",
     # Confidence
     "compute_reconstruction_confidence",

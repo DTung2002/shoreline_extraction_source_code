@@ -1,6 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import logging
+import os
 
 import numpy as np
 import rasterio
@@ -180,11 +182,11 @@ def read_tci(safe_root, target_profile=None):
 
 def load_s2_bands(safe_path, target_profile=None):
     """
-    Read the 5 required Sentinel-2 bands (B02, B03, B04, B08, B11) 
+    Read the 6 required Sentinel-2 bands (B02, B03, B04, B08, B11, B12)
     and resample them to a common 10m grid (matching B03).
     
     Returns:
-        tuple: (b02, b03, b04, nir, swir, reference_profile)
+        tuple: (b02, b03, b04, nir, swir, swir2, reference_profile)
     """
     reference_profile = target_profile or get_band_profile(safe_path, "B03")
     b02, _ = read_band(safe_path, "B02", target_profile=reference_profile, resampling=Resampling.bilinear)
@@ -192,8 +194,9 @@ def load_s2_bands(safe_path, target_profile=None):
     b04, _ = read_band(safe_path, "B04", target_profile=reference_profile, resampling=Resampling.bilinear)
     nir, _ = read_band(safe_path, "B08", target_profile=reference_profile, resampling=Resampling.bilinear)
     swir, _ = read_band(safe_path, "B11", target_profile=reference_profile, resampling=Resampling.bilinear)
+    swir2, _ = read_band(safe_path, "B12", target_profile=reference_profile, resampling=Resampling.bilinear)
 
-    return b02, b03, b04, nir, swir, reference_profile
+    return b02, b03, b04, nir, swir, swir2, reference_profile
 
 
 def _safe_band_name(band: str) -> str:
@@ -222,8 +225,13 @@ def _resolve_band_cog_url(asset_urls: dict, band: str) -> str:
 def _remote_rasterio_options(asset_href: str) -> dict:
     options = {
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-        "GDAL_HTTP_MULTIRANGE": "YES",
-        "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
+        "GDAL_HTTP_MULTIRANGE": os.environ.get("GDAL_HTTP_MULTIRANGE", "YES"),
+        "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": os.environ.get("GDAL_HTTP_MERGE_CONSECUTIVE_RANGES", "YES"),
+        "GDAL_HTTP_CONNECTTIMEOUT": os.environ.get("GDAL_HTTP_CONNECTTIMEOUT", "30"),
+        "GDAL_HTTP_TIMEOUT": os.environ.get("GDAL_HTTP_TIMEOUT", "120"),
+        "GDAL_HTTP_LOW_SPEED_LIMIT": os.environ.get("GDAL_HTTP_LOW_SPEED_LIMIT", "1024"),
+        "GDAL_HTTP_LOW_SPEED_TIME": os.environ.get("GDAL_HTTP_LOW_SPEED_TIME", "60"),
+        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff",
     }
     if is_copernicus_dataspace_url(asset_href):
         token = get_copernicus_access_token()
@@ -377,7 +385,7 @@ def load_s2_bands_remote(
     target_profile=None,
 ) -> tuple:
     """
-    Read the 5 required Sentinel-2 bands (B02, B03, B04, B08, B11)
+    Read the 6 required Sentinel-2 bands (B02, B03, B04, B08, B11, B12)
     from remote COG URLs (or local paths) and resample to a common 10m grid.
 
     Args:
@@ -385,17 +393,30 @@ def load_s2_bands_remote(
         target_profile: Optional target rasterio profile (e.g. from get_band_profile_remote).
 
     Returns:
-        tuple: (b02, b03, b04, nir, swir, reference_profile)
+        tuple: (b02, b03, b04, nir, swir, swir2, reference_profile)
     """
     if target_profile is None:
         reference_profile = get_band_profile_remote(asset_urls, "B03")
     else:
         reference_profile = target_profile
 
-    b02, _ = read_band_remote(asset_urls, "B02", target_profile=reference_profile, resampling=Resampling.bilinear)
-    b03, _ = read_band_remote(asset_urls, "B03", target_profile=reference_profile, resampling=Resampling.bilinear)
-    b04, _ = read_band_remote(asset_urls, "B04", target_profile=reference_profile, resampling=Resampling.bilinear)
-    nir, _ = read_band_remote(asset_urls, "B08", target_profile=reference_profile, resampling=Resampling.bilinear)
-    swir, _ = read_band_remote(asset_urls, "B11", target_profile=reference_profile, resampling=Resampling.bilinear)
+    logger = logging.getLogger(__name__)
+    bands = {}
+    for band in ("B02", "B03", "B04", "B08", "B11", "B12"):
+        logger.info("Reading remote band %s", band)
+        bands[band], _ = read_band_remote(
+            asset_urls,
+            band,
+            target_profile=reference_profile,
+            resampling=Resampling.bilinear,
+        )
 
-    return b02, b03, b04, nir, swir, reference_profile
+    return (
+        bands["B02"],
+        bands["B03"],
+        bands["B04"],
+        bands["B08"],
+        bands["B11"],
+        bands["B12"],
+        reference_profile,
+    )

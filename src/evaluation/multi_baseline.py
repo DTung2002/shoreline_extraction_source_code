@@ -13,6 +13,7 @@ from src.evaluation.transect_metrics import (
     calculate_transect_intersections,
     calculate_validation_metrics,
 )
+from src.features.indices import compute_awei_nsh
 from src.io.save_vector import shorelines_to_geodataframe
 from src.postprocess.smooth import refine_shorelines
 
@@ -65,13 +66,6 @@ def _segment_lengths_m(result, profile):
     return [float(line.length) for line in _flatten_lines(geom)]
 
 
-def compute_awei_nsh(green, nir, swir):
-    green = np.asarray(green, dtype=np.float32)
-    nir = np.asarray(nir, dtype=np.float32)
-    swir = np.asarray(swir, dtype=np.float32)
-    return (4.0 * (green - swir) - (0.25 * nir + 2.75 * swir)).astype(np.float32)
-
-
 def _valid_index_values(index_field, clear_mask, nodata_mask):
     valid_mask = np.asarray(clear_mask, dtype=bool) & (~np.asarray(nodata_mask, dtype=bool))
     values = np.asarray(index_field, dtype=np.float32)[valid_mask]
@@ -95,13 +89,13 @@ def _resolve_threshold(index_field, clear_mask, nodata_mask, threshold_mode, fix
     return float(threshold_otsu(values))
 
 
-def _index_to_probability(index_field, threshold):
+def _index_to_water_score(index_field, threshold):
     field = np.asarray(index_field, dtype=np.float32)
     lower = float(np.nanpercentile(field[np.isfinite(field)], 5)) if np.isfinite(field).any() else -1.0
     upper = float(np.nanpercentile(field[np.isfinite(field)], 95)) if np.isfinite(field).any() else 1.0
     scale = max((upper - lower) * 0.5, 1e-3)
-    pseudo_prob = 0.5 + (field - float(threshold)) / (2.0 * scale)
-    return np.clip(pseudo_prob, 0.0, 1.0).astype(np.float32)
+    pseudo_score = 0.5 + (field - float(threshold)) / (2.0 * scale)
+    return np.clip(pseudo_score, 0.0, 1.0).astype(np.float32)
 
 
 def _keep_border_connected_water(mask, border_width=2, min_size=64):
@@ -208,13 +202,13 @@ def extract_index_baseline(
         refinement = _apply_matched_refinement(shorelines, scene_inputs.get("profile"))
         shorelines = refinement["shorelines"]
         refinement_metadata = refinement["metadata"]
-    pseudo_prob = _index_to_probability(index_field, threshold)
+    pseudo_score = _index_to_water_score(index_field, threshold)
     family = "matched_binary_contour" if matched_refine else "independent_binary_contour"
     postprocess_level = "matched_refine" if matched_refine else "raw"
     result = {
         "method": key,
         "shorelines": shorelines,
-        "display_field": pseudo_prob,
+        "display_field": pseudo_score,
         "display_label": label,
         "display_range": (0.0, 1.0),
         "title": f"{label} baseline",
@@ -235,7 +229,7 @@ def extract_index_baseline(
         "uses_temporal_guide": False,
         "uses_tidal_correction": False,
         "uses_proposed_cloud_detour_regularization": False,
-        "uses_probability_field": False,
+        "uses_water_score_field": False,
         "uses_topology_pruning": False,
         "postprocess_level": postprocess_level,
     }
@@ -257,7 +251,12 @@ def extract_index_baseline(
 def build_multi_baseline_results(scene_inputs):
     ndwi = np.asarray(scene_inputs["ndwi"], dtype=np.float32)
     mndwi = np.asarray(scene_inputs["mndwi"], dtype=np.float32)
-    awei = compute_awei_nsh(scene_inputs["b03"], scene_inputs["nir"], scene_inputs["swir"])
+    awei = compute_awei_nsh(
+        scene_inputs["b03"],
+        scene_inputs["nir"],
+        scene_inputs["swir"],
+        scene_inputs.get("swir2", scene_inputs["swir"]),
+    )
 
     return [
         extract_index_baseline(

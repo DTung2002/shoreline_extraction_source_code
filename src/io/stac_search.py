@@ -32,6 +32,7 @@ BAND_ASSET_KEYS = {
     "B04": ("red", "B04", "B04_10m", "red-jp2"),
     "B08": ("nir", "nir08", "B08", "B08_10m", "nir-jp2"),
     "B11": ("swir16", "B11", "B11_20m", "swir16-jp2"),
+    "B12": ("swir22", "B12", "B12_20m", "swir22-jp2"),
     "TCI": ("visual", "TCI", "visual-jp2", "TCI_10m"),
     "SCL": ("scl", "SCL", "SCL_20m", "scl-jp2"),
     "AOT": ("aot", "AOT", "AOT_10m", "aot-jp2"),

@@ -38,7 +38,7 @@ from src.reconstruction.tide import (
 )
 from src.reconstruction.spatial_inpainting import (
     inpaint_spectral,
-    inpaint_water_probability,
+    inpaint_water_score,
     fill_cloud_gaps_in_mask,
 )
 from src.reconstruction.confidence import (
@@ -431,34 +431,34 @@ class TestSpatialInpainting:
         
         assert np.allclose(result, image)
     
-    def test_inpaint_water_probability(self):
-        prob_map = np.zeros((50, 50), dtype=np.float32)
-        prob_map[:25, :] = 0.8  # Water at top
-        prob_map[25:, :] = 0.2  # Land at bottom
+    def test_inpaint_water_score(self):
+        water_score_map = np.zeros((50, 50), dtype=np.float32)
+        water_score_map[:25, :] = 0.8  # Water at top
+        water_score_map[25:, :] = 0.2  # Land at bottom
         
         cloud_mask = np.zeros((50, 50), dtype=bool)
         cloud_mask[20:30, 20:30] = True
         
-        water_mask = prob_map > 0.5
+        water_mask = water_score_map > 0.5
         
-        result = inpaint_water_probability(prob_map, cloud_mask, water_mask)
+        result = inpaint_water_score(water_score_map, cloud_mask, water_mask)
         
-        assert result.shape == prob_map.shape
-        # Cloud pixels should have intermediate probabilities
+        assert result.shape == water_score_map.shape
+        # Cloud pixels should have intermediate water-score values
         cloud_values = result[cloud_mask]
         assert np.all(cloud_values >= 0.1)
         assert np.all(cloud_values <= 0.9)
 
-    def test_inpaint_water_probability_can_use_reconstructed_cloud_labels(self):
-        prob_map = np.full((40, 40), 0.2, dtype=np.float32)
+    def test_inpaint_water_score_can_use_reconstructed_cloud_labels(self):
+        water_score_map = np.full((40, 40), 0.2, dtype=np.float32)
         cloud_mask = np.zeros((40, 40), dtype=bool)
         cloud_mask[:, 10:30] = True
 
         reconstructed_water = np.zeros((40, 40), dtype=bool)
         reconstructed_water[:, :20] = True
 
-        result = inpaint_water_probability(
-            prob_map,
+        result = inpaint_water_score(
+            water_score_map,
             cloud_mask,
             reconstructed_water,
             honor_reconstructed_mask=True,
@@ -466,7 +466,7 @@ class TestSpatialInpainting:
 
         assert result[20, 14] > 0.7
         assert result[20, 25] < 0.3
-        assert np.allclose(result[~cloud_mask], prob_map[~cloud_mask])
+        assert np.allclose(result[~cloud_mask], water_score_map[~cloud_mask])
     
     def test_fill_cloud_gaps_in_mask_majority(self):
         binary_mask = np.zeros((20, 20), dtype=bool)
@@ -590,20 +590,20 @@ class TestIntegration:
             rows = np.rint(segment[:, 1]).astype(int)
             assert not np.any(replacement_mask[rows, cols])
 
-    def test_apply_cloud_reconstruction_updates_probability_only_inside_cloud_or_reconstruction_zone(
+    def test_apply_cloud_reconstruction_updates_water_score_only_inside_cloud_or_reconstruction_zone(
         self,
         timestamp,
         location,
     ):
-        prob = np.full((200, 200), 0.1, dtype=np.float32)
-        prob[:100, :] = 0.9
+        water_score = np.full((200, 200), 0.1, dtype=np.float32)
+        water_score[:100, :] = 0.9
         clear_mask = np.ones((200, 200), dtype=bool)
         clear_mask[80:120, 60:140] = False
         land_mask = np.zeros((200, 200), dtype=bool)
         land_mask[100:, :] = True
 
         scene_inputs = {
-            'prob': prob,
+            'water_score': water_score,
             'clear_mask': clear_mask,
             'land_mask': land_mask,
             'profile': None,
@@ -621,22 +621,22 @@ class TestIntegration:
         )
 
         reconstruction_zone_mask = updated['reconstruction_zone_mask']
-        diff_mask = np.abs(updated['prob_reconstructed'] - prob) > 1e-6
-        probability_update_mask = reconstruction_zone_mask | ~clear_mask
+        diff_mask = np.abs(updated['water_score_reconstructed'] - water_score) > 1e-6
+        water_score_update_mask = reconstruction_zone_mask | ~clear_mask
 
         assert np.any(reconstruction_zone_mask)
-        assert not np.any(diff_mask & ~probability_update_mask)
+        assert not np.any(diff_mask & ~water_score_update_mask)
 
     def test_reconstruct_and_extract_shoreline_falls_back_on_unstable_result(self, monkeypatch):
-        prob = np.zeros((80, 80), dtype=np.float32)
-        prob[:40, :] = 1.0
+        water_score = np.zeros((80, 80), dtype=np.float32)
+        water_score[:40, :] = 1.0
         land_mask = np.zeros((80, 80), dtype=bool)
         land_mask[40:, :] = True
         clear_mask = np.ones((80, 80), dtype=bool)
         base_shoreline = np.array([[float(col), 39.5] for col in range(10, 70)], dtype=np.float32)
 
         scene_inputs = {
-            'prob': prob,
+            'water_score': water_score,
             'clear_mask': clear_mask,
             'land_mask': land_mask,
             'profile': None,
@@ -649,7 +649,7 @@ class TestIntegration:
 
         def fake_apply_cloud_reconstruction(*args, **kwargs):
             updated = dict(scene_inputs)
-            updated['prob_reconstructed'] = np.full_like(prob, 0.25)
+            updated['water_score_reconstructed'] = np.full_like(water_score, 0.25)
             updated['reconstruction_confidence'] = {
                 'confidence': 0.55,
                 'components': {'geometry': 0.2, 'dem': 0.2},
@@ -657,10 +657,10 @@ class TestIntegration:
                 'reasons': ['DEM contour mismatch: avg distance 50.0 pixels'],
                 'high_uncertainty': True,
             }
-            updated['reconstruction_zone_mask'] = np.ones_like(prob, dtype=bool)
+            updated['reconstruction_zone_mask'] = np.ones_like(water_score, dtype=bool)
             updated['reconstructed_shorelines'] = unstable_segments
             updated['reconstruction_gap_info'] = {
-                'gap_mask': np.ones_like(prob, dtype=bool),
+                'gap_mask': np.ones_like(water_score, dtype=bool),
                 'gap_regions': [],
                 'gap_sizes': np.array([20.0], dtype=np.float32),
                 'shoreline_endpoints': [],
@@ -686,13 +686,13 @@ class TestIntegration:
         assert result['reconstruction_fallback_reason'] is not None
         assert result['reconstruction_decision']['reconstruction_generated']
         assert not result['reconstruction_decision']['used_reconstruction']
-        assert np.allclose(result['prob_map_used'], prob)
+        assert np.allclose(result['water_score_map_used'], water_score)
         assert len(result['shorelines']) == 1
         assert np.allclose(result['shorelines'][0], base_shoreline)
 
     def test_reconstruct_and_extract_shoreline_filters_fragmented_segments(self, monkeypatch):
-        prob = np.zeros((80, 80), dtype=np.float32)
-        prob[:40, :] = 1.0
+        water_score = np.zeros((80, 80), dtype=np.float32)
+        water_score[:40, :] = 1.0
         land_mask = np.zeros((80, 80), dtype=bool)
         land_mask[40:, :] = True
         clear_mask = np.ones((80, 80), dtype=bool)
@@ -700,7 +700,7 @@ class TestIntegration:
         reconstructed_main = np.array([[float(col), 41.0] for col in range(15, 65)], dtype=np.float32)
 
         scene_inputs = {
-            'prob': prob,
+            'water_score': water_score,
             'clear_mask': clear_mask,
             'land_mask': land_mask,
             'profile': None,
@@ -714,7 +714,7 @@ class TestIntegration:
 
         def fake_apply_cloud_reconstruction(*args, **kwargs):
             updated = dict(scene_inputs)
-            updated['prob_reconstructed'] = np.full_like(prob, 0.75)
+            updated['water_score_reconstructed'] = np.full_like(water_score, 0.75)
             updated['reconstruction_confidence'] = {
                 'confidence': 0.72,
                 'components': {'geometry': 0.8, 'dem': 0.7},
@@ -722,10 +722,10 @@ class TestIntegration:
                 'reasons': [],
                 'high_uncertainty': False,
             }
-            updated['reconstruction_zone_mask'] = np.ones_like(prob, dtype=bool)
+            updated['reconstruction_zone_mask'] = np.ones_like(water_score, dtype=bool)
             updated['reconstructed_shorelines'] = fragmented_segments
             updated['reconstruction_gap_info'] = {
-                'gap_mask': np.ones_like(prob, dtype=bool),
+                'gap_mask': np.ones_like(water_score, dtype=bool),
                 'gap_regions': [],
                 'gap_sizes': np.array([12.0], dtype=np.float32),
                 'shoreline_endpoints': [],
@@ -750,7 +750,7 @@ class TestIntegration:
         assert result['reconstruction_applied']
         assert result['reconstruction_fallback_reason'] is None
         assert result['reconstruction_decision']['used_reconstruction']
-        assert not np.allclose(result['prob_map_used'], prob)
+        assert not np.allclose(result['water_score_map_used'], water_score)
         assert any(np.allclose(segment, reconstructed_main) for segment in result['shorelines'])
         assert result['reconstruction_segment_filtering']['input_segments'] == 41
         assert result['reconstruction_segment_filtering']['kept_segments'] < 41

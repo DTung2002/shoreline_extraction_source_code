@@ -129,7 +129,7 @@ def _resolve_processing_scale(shape, upsample, max_processing_pixels=MAX_SHORELI
 
 
 def extract_shoreline(
-    prob_map,
+    water_score_map,
     land_mask=None,
     level=0.5,
     min_area=400,
@@ -146,27 +146,41 @@ def extract_shoreline(
     exclusion_buffer_px=0,
 ):
     """
-    Extract shoreline contours from a water-probability map.
+    Extract shoreline contours from a bounded water-score map.
     """
-    prob_map = np.nan_to_num(prob_map, nan=0.0).astype(np.float32)
+    water_score_map = np.nan_to_num(water_score_map, nan=0.0).astype(np.float32)
     exclusion_mask_native = None
     if exclusion_mask is not None:
         exclusion_mask_native = np.asarray(exclusion_mask, dtype=bool)
-        if exclusion_mask_native.shape != prob_map.shape:
-            raise ValueError("exclusion_mask must have the same shape as prob_map")
+        if exclusion_mask_native.shape != water_score_map.shape:
+            raise ValueError("exclusion_mask must have the same shape as water_score_map")
         if exclusion_buffer_px > 0:
             exclusion_mask_native = morphology.binary_dilation(
                 exclusion_mask_native,
                 morphology.disk(int(exclusion_buffer_px)),
             )
 
-    ocean_mask = prob_map >= level
+    ocean_mask = water_score_map >= level
+
+    # AWEI-derived land support is a hard geometric guard. Without this
+    # step, a spectrally bright inland patch can remain classified as water
+    # and the contour can run through land before support checks are applied.
+    land_support = None
+    if land_mask is not None:
+        land_support = np.asarray(land_mask, dtype=bool).copy()
+        land_support = morphology.binary_closing(land_support, morphology.disk(2))
+        land_support = morphology.remove_small_objects(land_support, min_size=128)
+        ocean_mask &= ~land_support
 
     closed_ocean = morphology.binary_closing(ocean_mask, morphology.disk(2))
     bridge_mask = closed_ocean & (~ocean_mask)
-    prob_map[bridge_mask] = 1.0
+    water_score_map[bridge_mask] = 1.0
 
     ocean_mask = morphology.binary_closing(closed_ocean, morphology.square(closing_size))
+    # AWEI can produce isolated near-zero spectral patches. Remove these
+    # before contour tracing so noisy pixels cannot create pathological
+    # candidate counts or be mistaken for coastal water.
+    ocean_mask = morphology.remove_small_objects(ocean_mask, min_size=int(min_area))
     ocean_mask = morphology.remove_small_holes(ocean_mask, area_threshold=min_area)
 
     if prune_sigma > 0:
@@ -206,20 +220,18 @@ def extract_shoreline(
             ocean_mask = labels == areas.argmax()
 
     land_distance = None
-    if land_mask is not None:
-        land_mask = np.asarray(land_mask, dtype=bool).copy()
-        land_mask &= ~ocean_mask
-        land_mask = morphology.binary_closing(land_mask, morphology.disk(3))
-        land_mask = morphology.remove_small_objects(land_mask, min_size=256)
-        land_distance = distance_transform_edt(~land_mask)
+    if land_support is not None:
+        land_support = morphology.binary_closing(land_support, morphology.disk(3))
+        land_support = morphology.remove_small_objects(land_support, min_size=256)
+        land_distance = distance_transform_edt(~land_support)
 
     processing_scale = _resolve_processing_scale(
-        prob_map.shape,
+        water_score_map.shape,
         upsample,
         max_processing_pixels=max_processing_pixels,
     )
 
-    shoreline_field = np.where(ocean_mask, prob_map, 0.0)
+    shoreline_field = np.where(ocean_mask, water_score_map, 0.0)
     contour_mask = None
     if exclusion_mask_native is not None:
         contour_mask = ~exclusion_mask_native

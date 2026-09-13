@@ -1,5 +1,11 @@
-DEFAULT_WATER_PROBABILITY_LEVEL = 0.5
+DEFAULT_WATER_SCORE_LEVEL = 0.5
+DEFAULT_AWEI_CONFIG = {
+    "variant": "AWEI_sh",
+    "threshold": 0.0,
+    "score_scale": 12.0,
+}
 DEFAULT_UPSAMPLE = 3
+DEFAULT_MAX_SHORELINE_SEGMENTS = 64
 DEFAULT_CLOUD_EXCLUSION_BUFFER_PX = 0
 DEFAULT_COMPARISON_MIN_SHORELINE_LENGTH_PX = 40
 DEFAULT_COMPARISON_PRUNE_SIGMA = 30
@@ -33,7 +39,7 @@ DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
 
 DEFAULT_TEMPORAL_REFERENCE_CONFIG = {
     "max_reference_tide_delta_m": 1.0,
-    "probability_candidate_guide": {
+    "awei_candidate_guide": {
         "missing_distance_px": 25.0,
         "allow_clear_supplement": True,
         "max_endpoint_distance_m": 650.0,
@@ -69,6 +75,8 @@ DEFAULT_SHORELINE_REFINEMENT_CONFIG = {
     "clear_anchor_max_distance_px": 6.0,
     "clear_anchor_strength": 0.85,
     "clear_anchor_cloud_buffer_px": 5,
+    "land_boundary_guard_enabled": True,
+    "land_boundary_max_snap_distance_px": 20.0,
     "final_regularization_clear_anchor_cloud_buffer_px": 12,
     "final_regularization_clear_guard_enabled": True,
     "final_regularization_max_clear_anchor_mae_px": 7.5,

@@ -1,5 +1,7 @@
 param(
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [string]$CasesRoot,
+    [string]$CurrentRoot
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,6 +10,12 @@ $renderer = Join-Path $PSScriptRoot "render_paper_assets.py"
 $arguments = @($renderer)
 if ($CheckOnly) {
     $arguments += "--check-only"
+}
+if ($CasesRoot) {
+    $arguments += @("--cases-root", $CasesRoot)
+}
+if ($CurrentRoot) {
+    $arguments += @("--current-root", $CurrentRoot)
 }
 
 Push-Location $repoRoot

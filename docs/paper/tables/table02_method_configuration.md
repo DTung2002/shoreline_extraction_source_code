@@ -1,10 +1,10 @@
-# Table 2. Method configuration used in the current demonstration
+# Table 2. Method configuration after the AWEI_sh switch
 
 | Component | Parameter | Value | Source |
 | --- | --- | --- | --- |
-| Water probability | Primary index | MNDWI | src/model/probability.py |
-| Water probability | Logit | 12 x MNDWI - 0.5 - 1.5 x NIR - 1.0 x SWIR - terrain penalty | src/model/probability.py |
-| Shoreline contour | Probability level | 0.5 | src/config/config.py |
+| Water index | Primary index | AWEI_sh using B02/B03/B08/B11/B12 | src/features/indices.py |
+| Water score | Mapping | sigmoid(12 x (AWEI_sh - 0.0) - terrain penalty) | src/model/water_score.py |
+| Shoreline contour | AWEI-equivalent score level | 0.5 (AWEI_sh = 0 before terrain penalty) | src/config/config.py |
 | Sub-pixel contour | Upsampling factor | 3 | src/config/config.py |
 | Terrain penalty | Weight / slope / elevation / cap | 0.5 / 18.0 deg / 8.0 m / 4.0 | Run metadata |
 | Tidal correction | Target datum | 0.00 m | Run metadata |

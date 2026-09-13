@@ -309,21 +309,21 @@ def plot_water_detection_overview(
     raw_rgb,
     rgb,
     shoreline,
-    prob=None,
+    water_score=None,
     masks=None,
     title="Final Overlay",
     save_path=None,
     max_dim=2048,
-    prob_label="Water Probability Map",
-    prob_vmin=0.0,
-    prob_vmax=1.0,
+    water_score_label="AWEI Water Score Map",
+    water_score_vmin=0.0,
+    water_score_vmax=1.0,
 ):
     h_img, w_img = rgb.shape[:2]
     step = _display_step(h_img, w_img, max_dim)
 
     display_raw_rgb = _rgb_for_display(raw_rgb[::step, ::step, :])
     display_rgb = _rgb_for_display(rgb[::step, ::step, :])
-    display_prob = None if prob is None else np.nan_to_num(prob[::step, ::step], nan=0.0)
+    display_score = None if water_score is None else np.nan_to_num(water_score[::step, ::step], nan=0.0)
 
     aspect = h_img / w_img
     fig_w = 7.2
@@ -354,17 +354,17 @@ def plot_water_detection_overview(
             _draw_mask_overlay(axes[0, 1], land_ds, "#2ca25f", alpha=0.20)
     _set_paper_panel(axes[0, 1], "(B)", "Clear/cloud and land masks")
 
-    if display_prob is not None:
-        prob_im = axes[1, 0].imshow(
-            display_prob,
+    if display_score is not None:
+        score_im = axes[1, 0].imshow(
+            display_score,
             cmap="viridis",
-            vmin=prob_vmin,
-            vmax=prob_vmax,
+            vmin=water_score_vmin,
+            vmax=water_score_vmax,
         )
-        _set_paper_panel(axes[1, 0], "(C)", prob_label)
+        _set_paper_panel(axes[1, 0], "(C)", water_score_label)
     else:
-        prob_im = None
-        _set_paper_panel(axes[1, 0], "(C)", prob_label)
+        score_im = None
+        _set_paper_panel(axes[1, 0], "(C)", water_score_label)
 
     axes[1, 1].imshow(display_raw_rgb)
     if step == 1:
@@ -376,7 +376,7 @@ def plot_water_detection_overview(
     _plot_segments(axes[1, 1], display_shoreline)
     _set_paper_panel(axes[1, 1], "(D)", title)
 
-    if prob_im is not None:
+    if score_im is not None:
         from mpl_toolkits.axes_grid1.inset_locator import inset_axes
         cax = inset_axes(
             axes[1, 0],
@@ -387,7 +387,7 @@ def plot_water_detection_overview(
             bbox_transform=axes[1, 0].transAxes,
             borderpad=0,
         )
-        cbar = fig.colorbar(prob_im, cax=cax, orientation="horizontal")
+        cbar = fig.colorbar(score_im, cax=cax, orientation="horizontal")
         cbar.ax.xaxis.set_ticks_position("top")
         cbar.ax.tick_params(labelsize=5.8, length=1.6, pad=1)
 
@@ -400,20 +400,27 @@ def plot_water_detection_overview(
         plt.show()
 
 
-def export_water_probability_map(prob, save_path, max_dim=2048):
-    """Centralized styling for the standalone probability map."""
-    prob = np.asarray(prob, dtype=np.float32)
-    h_img, w_img = prob.shape
+def export_awei_map(
+    water_score,
+    save_path,
+    max_dim=2048,
+    *,
+    colorbar_label="Water Score",
+    title="Water Score Map",
+):
+    """Render the bounded score derived from the active water index."""
+    water_score = np.asarray(water_score, dtype=np.float32)
+    h_img, w_img = water_score.shape
     step = _display_step(h_img, w_img, max_dim)
-    display_prob = np.nan_to_num(prob[::step, ::step], nan=0.0)
-    display_h, display_w = display_prob.shape
+    display_score = np.nan_to_num(water_score[::step, ::step], nan=0.0)
+    display_h, display_w = display_score.shape
     h_img, w_img = display_h, display_w
     aspect = h_img / w_img
     fig_w = 10.0
     fig_h = 10.0 * aspect
 
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=300)
-    im = ax.imshow(display_prob, cmap="viridis", vmin=0.0, vmax=1.0)
+    im = ax.imshow(display_score, cmap="viridis", vmin=0.0, vmax=1.0)
     
     # Use make_axes_locatable to append colorbar to the right of the plot
     from mpl_toolkits.axes_grid1 import make_axes_locatable
@@ -421,10 +428,10 @@ def export_water_probability_map(prob, save_path, max_dim=2048):
     cax = divider.append_axes("right", size="5%", pad=0.1)
     
     cbar = fig.colorbar(im, cax=cax, orientation="vertical")
-    cbar.set_label("Water Probability", fontsize=12, weight='bold')
+    cbar.set_label(colorbar_label, fontsize=12, weight='bold')
     cbar.ax.tick_params(labelsize=10)
     
-    ax.set_title("Water Probability Map", fontweight='bold', fontsize=14)
+    ax.set_title(title, fontweight='bold', fontsize=14)
     ax.axis("off")
     
     # Re-balance margins to ensure the image+colorbar unit is centered on the 3000x3000px canvas

@@ -38,3 +38,29 @@ services:
       - -m
       - src.pipeline.test_tidal_correction
     restart: "no"
+
+  shoreline_batch:
+    build:
+      context: .
+    image: tung02/shoreline-extraction:latest
+    env_file:
+      - .env.copernicus
+    dns:
+      - 8.8.8.8
+    volumes:
+      - ./data/output_batch:/app/data/output_batch
+      - ./data/dem:/app/data/dem
+    entrypoint:
+      - python
+      - scripts/run_batch_pipeline.py
+    command:
+      - --manifest
+      - /app/docs/paper/other/batch_cases_2026.csv
+      - --output-root
+      - /app/data/output_batch
+      - --resume
+      - --continue-on-error
+      - --enable-tidal-correction
+      - --memory-profile
+      - "${MEMORY_PROFILE:-2.5gb}"
+    restart: "no"
