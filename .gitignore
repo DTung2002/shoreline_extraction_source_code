@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv/
 .venv*/
 venv/
 ENV/
@@ -11,26 +12,25 @@ tmp_pytest/
 tmp_*.png
 *.log
 
-# Credentials and machine-specific environment files
+# Local credentials and environment overrides
 /.env
 /.env.*
 !/.env.copernicus.example
 !/.env.example
 
-# Local Sentinel scene, DEM, cache, and pipeline result data
-/data/cache/
-/data/config/
-/data/dem/
-/data/output/
-/data/output_*/
+# Acquired scenes, DEMs, caches, intermediate rasters, and run outputs
+/data/
 
-# Keep paper sources, curated figures, tables, and manifests.
-# Drop generated previews and bulky/replay output archives.
+# Keep the paper source package, but not generated previews or working exports
 /docs/*
 !/docs/paper/
+/docs/paper/*
 !/docs/paper/**
 /docs/paper/paper_preview.html
 /docs/paper/paper_4part_preview.html
+
+# Keep only the seven code-rendered publication figures. Ignore source images,
+# alternate drafts, and one-off exports placed beside them.
 /docs/paper/figures/*
 !/docs/paper/figures/fig01_study_area_and_data.png
 !/docs/paper/figures/fig02_processing_workflow.png
@@ -39,9 +39,9 @@ tmp_*.png
 !/docs/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png
 !/docs/paper/figures/fig06_operational_upgrade_framework.png
 !/docs/paper/figures/fig07_four_case_awei_evidence.png
+
+# Local generated evidence packages and document exports
 /docs/paper/other/output/
 /docs/paper/other/.output_pruned/
 /docs/paper/other/generated/
-
-# Local exported Word documents
 /docx/
