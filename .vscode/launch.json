@@ -1,1 +1,0 @@
-{`n  "version": "0.2.0",`n  "configurations": [ `n    {`n      "name": "Python: Run Pipeline",`n      "type": "python",`n      "request": "launch",`n      "program": "${workspaceFolder}/src/pipeline/run_pipeline.py",`n      "console": "integratedTerminal"`n    }`n  ]`n}
