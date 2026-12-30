@@ -1,10 +1,47 @@
+# Python and local development state
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv*/
-docs/*
-!docs/paper/
-!docs/paper/**
-data/*
-.env.copernicus
-docs/
+venv/
+ENV/
+.vscode/
+.agents/
+tmp_pytest/
+tmp_*.png
+*.log
+
+# Credentials and machine-specific environment files
+/.env
+/.env.*
+!/.env.copernicus.example
+!/.env.example
+
+# Local Sentinel scene, DEM, cache, and pipeline result data
+/data/cache/
+/data/config/
+/data/dem/
+/data/output/
+/data/output_*/
+
+# Keep paper sources, curated figures, tables, and manifests.
+# Drop generated previews and bulky/replay output archives.
+/docs/*
+!/docs/paper/
+!/docs/paper/**
+/docs/paper/paper_preview.html
+/docs/paper/paper_4part_preview.html
+/docs/paper/figures/*
+!/docs/paper/figures/fig01_study_area_and_data.png
+!/docs/paper/figures/fig02_processing_workflow.png
+!/docs/paper/figures/fig03_representative_outputs.png
+!/docs/paper/figures/fig04_method_and_tide_comparison.png
+!/docs/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png
+!/docs/paper/figures/fig06_operational_upgrade_framework.png
+!/docs/paper/figures/fig07_four_case_awei_evidence.png
+/docs/paper/other/output/
+/docs/paper/other/.output_pruned/
+/docs/paper/other/generated/
+
+# Local exported Word documents
+/docx/

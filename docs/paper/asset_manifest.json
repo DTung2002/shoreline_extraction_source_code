@@ -17,22 +17,26 @@
     "docs/paper/tables/table05_four_case_awei_results.md"
   ],
   "source_files": [
-    "data/output_batch/case_A/postprocessing/json/postprocessing_selection.json",
-    "data/output_batch/case_A/postprocessing/json/postprocessed_metadata.json",
-    "data/output_batch/case_A/postprocessing/json/target_awei_metadata.json",
-    "data/output_batch/case_A/postprocessing/logs/run_water_detection.log",
-    "data/output_batch/case_B/postprocessing/json/postprocessing_selection.json",
-    "data/output_batch/case_B/postprocessing/json/postprocessed_metadata.json",
-    "data/output_batch/case_B/postprocessing/json/target_awei_metadata.json",
-    "data/output_batch/case_B/postprocessing/logs/run_water_detection.log",
-    "data/output_batch/case_C/postprocessing/json/postprocessing_selection.json",
-    "data/output_batch/case_C/postprocessing/json/postprocessed_metadata.json",
-    "data/output_batch/case_C/postprocessing/json/target_awei_metadata.json",
-    "data/output_batch/case_C/postprocessing/logs/run_water_detection.log",
-    "data/output_batch/case_D/postprocessing/json/postprocessing_selection.json",
-    "data/output_batch/case_D/postprocessing/json/postprocessed_metadata.json",
-    "data/output_batch/case_D/postprocessing/json/target_awei_metadata.json",
-    "data/output_batch/case_D/postprocessing/logs/run_water_detection.log"
+    "data/output/postprocessing/json/postprocessing_selection.json",
+    "data/output/postprocessing/json/postprocessed_metadata.json",
+    "data/output/postprocessing/json/target_awei_metadata.json",
+    "data/output/postprocessing/logs/run_water_detection.log",
+    "data/output_awei_target_20260317_20260911/postprocessing/json/postprocessing_selection.json",
+    "data/output_awei_target_20260317_20260911/postprocessing/json/postprocessed_metadata.json",
+    "data/output_awei_target_20260317_20260911/postprocessing/json/target_awei_metadata.json",
+    "data/output_awei_target_20260317_20260911/postprocessing/logs/run_water_detection.log",
+    "data/output_awei_target_20260322_20260911/postprocessing/json/postprocessing_selection.json",
+    "data/output_awei_target_20260322_20260911/postprocessing/json/postprocessed_metadata.json",
+    "data/output_awei_target_20260322_20260911/postprocessing/json/target_awei_metadata.json",
+    "data/output_awei_target_20260322_20260911/postprocessing/logs/run_water_detection.log",
+    "data/output_awei_target_20260416_20260911/postprocessing/json/postprocessing_selection.json",
+    "data/output_awei_target_20260416_20260911/postprocessing/json/postprocessed_metadata.json",
+    "data/output_awei_target_20260416_20260911/postprocessing/json/target_awei_metadata.json",
+    "data/output_awei_target_20260416_20260911/postprocessing/logs/run_water_detection.log",
+    "data/output_awei_target_20260506_20260911/postprocessing/json/postprocessing_selection.json",
+    "data/output_awei_target_20260506_20260911/postprocessing/json/postprocessed_metadata.json",
+    "data/output_awei_target_20260506_20260911/postprocessing/json/target_awei_metadata.json",
+    "data/output_awei_target_20260506_20260911/postprocessing/logs/run_water_detection.log"
   ],
   "archived_case_count": 4,
   "case_execution_summary": [
@@ -47,7 +51,7 @@
       "target_tide_level_m": 0.9421166666666667,
       "reference_tide_level_m": 0.9239559000002013,
       "target_reference_tide_delta_m": 0.018160766666465378,
-      "output_root": "data/output_batch/case_A"
+      "output_root": "data/output_awei_target_20260317_20260911"
     },
     {
       "case": "B",
@@ -60,7 +64,7 @@
       "target_tide_level_m": 1.0516666666666667,
       "reference_tide_level_m": 0.9239559000002013,
       "target_reference_tide_delta_m": 0.12771076666646541,
-      "output_root": "data/output_batch/case_B"
+      "output_root": "data/output_awei_target_20260322_20260911"
     },
     {
       "case": "C",
@@ -73,7 +77,7 @@
       "target_tide_level_m": 0.7745,
       "reference_tide_level_m": 0.9239559000002013,
       "target_reference_tide_delta_m": 0.14945590000020137,
-      "output_root": "data/output_batch/case_C"
+      "output_root": "data/output_awei_target_20260416_20260911"
     },
     {
       "case": "D",
@@ -86,7 +90,7 @@
       "target_tide_level_m": 0.9918333333333333,
       "reference_tide_level_m": 0.9239559000002013,
       "target_reference_tide_delta_m": 0.06787743333313201,
-      "output_root": "data/output_batch/case_D"
+      "output_root": "data/output_awei_target_20260506_20260911"
     }
   ],
   "execution_proof": "Each case has a distinct target date and target scene with its own JSON, log and PNG artifacts; the reference scene and processing configuration are shared.",

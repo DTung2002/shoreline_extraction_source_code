@@ -82,6 +82,8 @@ def run():
         min_slope_percent=1.0,
         max_shift_m=250.0,
         max_reference_elevation_m=20.0,
+        slope_source="fixed",
+        beach_slope_percent=2.25,
     )
     datum_corrected = apply_tidal_datum_correction(
         normalized["shorelines"],
@@ -92,6 +94,8 @@ def run():
         min_slope_percent=1.0,
         max_shift_m=250.0,
         max_reference_elevation_m=20.0,
+        slope_source="fixed",
+        beach_slope_percent=2.25,
     )
 
     report = {

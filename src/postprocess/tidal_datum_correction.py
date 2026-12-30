@@ -127,13 +127,40 @@ def apply_tidal_level_normalization(
     shift_smoothing_sigma_vertices=3.0,
     robust_slope_window_px=0,
     robust_slope_percentile=50.0,
+    slope_source="dem",
+    beach_slope_percent=2.25,
+    beach_slope_reference_range_percent=(1.5, 3.0),
 ):
     """
-    Shift shoreline vertices between two water levels using local DEM-derived slope.
+    Shift shoreline vertices between two water levels using a configurable beach slope.
+
+    ``slope_source="fixed"`` uses an empirical beach slope for the horizontal
+    shift while retaining the DEM for coastal-elevation filtering and normal
+    orientation.  ``slope_source="dem"`` preserves the legacy local-gradient
+    behavior.
     """
     source_level_m = float(source_level_m)
     target_level_m = float(target_level_m)
     water_level_delta_m = float(source_level_m - target_level_m)
+    slope_source = str(slope_source or "dem").strip().lower()
+    if slope_source not in {"dem", "fixed"}:
+        raise ValueError("slope_source must be either 'dem' or 'fixed'.")
+
+    configured_beach_slope_percent = float(beach_slope_percent)
+    if configured_beach_slope_percent <= 0.0:
+        raise ValueError("beach_slope_percent must be greater than zero.")
+    try:
+        slope_reference_range = [
+            float(beach_slope_reference_range_percent[0]),
+            float(beach_slope_reference_range_percent[1]),
+        ]
+    except (TypeError, IndexError, ValueError):
+        raise ValueError(
+            "beach_slope_reference_range_percent must contain two numeric values."
+        ) from None
+    if slope_reference_range[0] <= 0.0 or slope_reference_range[1] < slope_reference_range[0]:
+        raise ValueError("beach_slope_reference_range_percent must be a positive ascending range.")
+
     metadata = {
         "applied": False,
         "reason": None,
@@ -151,6 +178,11 @@ def apply_tidal_level_normalization(
         "mean_theoretical_shift_m": 0.0,
         "max_theoretical_shift_m": 0.0,
         "mean_local_slope_percent": 0.0,
+        "mean_effective_slope_percent": 0.0,
+        "min_slope_percent": float(min_slope_percent),
+        "beach_slope_source": slope_source,
+        "configured_beach_slope_percent": configured_beach_slope_percent,
+        "beach_slope_reference_range_percent": slope_reference_range,
         "shift_profile_smoothed": False,
         "shift_smoothing_sigma_vertices": float(shift_smoothing_sigma_vertices),
         "robust_slope_window_px": float(robust_slope_window_px),
@@ -163,9 +195,11 @@ def apply_tidal_level_normalization(
             "enabled": True,
             "mode": "per_vertex_normal_shift",
             "uses_local_dem_gradient": True,
-            "uses_local_beach_slope": True,
-            "uses_robust_slope_window": float(robust_slope_window_px) > 0,
-            "formula": "horizontal_shift_m = (source_level_m - target_level_m) / local_slope_rise_run",
+            "uses_local_beach_slope": slope_source == "dem",
+            "uses_empirical_beach_slope": slope_source == "fixed",
+            "uses_dem_slope_for_shift": slope_source == "dem",
+            "uses_robust_slope_window": slope_source == "dem" and float(robust_slope_window_px) > 0,
+            "formula": "horizontal_shift_m = (source_level_m - target_level_m) / effective_beach_slope_rise_run",
             "translation_only": False,
         },
     }
@@ -198,6 +232,7 @@ def apply_tidal_level_normalization(
     shift_samples_m = []
     theoretical_shift_samples_m = []
     slope_samples_percent = []
+    effective_slope_samples_percent = []
     slope_window_std_samples_percent = []
     slope_sample_counts = []
     shifted_segment_count = 0
@@ -220,13 +255,20 @@ def apply_tidal_level_normalization(
                 metadata["points_skipped"] += 1
                 continue
 
-            local_slope, slope_window_metadata = _sample_robust_slope(
-                slope_rise_run,
-                row,
-                col,
-                window_px=robust_slope_window_px,
-                percentile=robust_slope_percentile,
-            )
+            if slope_source == "fixed":
+                local_slope = configured_beach_slope_percent / 100.0
+                slope_window_metadata = {
+                    "slope_sample_count": 1,
+                    "slope_window_std_percent": 0.0,
+                }
+            else:
+                local_slope, slope_window_metadata = _sample_robust_slope(
+                    slope_rise_run,
+                    row,
+                    col,
+                    window_px=robust_slope_window_px,
+                    percentile=robust_slope_percentile,
+                )
             gradient_xy = np.array([dzdx[row, col], dzdy[row, col]], dtype=np.float32)
             uphill_normal = _orient_normal_uphill(normals[idx], gradient_xy, dem_filled, x, y)
             if uphill_normal is None:
@@ -245,6 +287,7 @@ def apply_tidal_level_normalization(
             shift_samples_m.append(abs(shift_m))
             theoretical_shift_samples_m.append(abs(theoretical_shift_m))
             slope_samples_percent.append(local_slope * 100.0)
+            effective_slope_samples_percent.append(slope_eff * 100.0)
             slope_window_std_samples_percent.append(slope_window_metadata["slope_window_std_percent"])
             slope_sample_counts.append(slope_window_metadata["slope_sample_count"])
             metadata["points_shifted"] += 1
@@ -272,6 +315,7 @@ def apply_tidal_level_normalization(
         metadata["mean_theoretical_shift_m"] = float(np.mean(theoretical_shift_samples_m))
         metadata["max_theoretical_shift_m"] = float(np.max(theoretical_shift_samples_m))
         metadata["mean_local_slope_percent"] = float(np.mean(slope_samples_percent))
+        metadata["mean_effective_slope_percent"] = float(np.mean(effective_slope_samples_percent))
         metadata["mean_slope_window_std_percent"] = float(np.mean(slope_window_std_samples_percent))
         metadata["mean_slope_sample_count"] = float(np.mean(slope_sample_counts))
     else:
@@ -304,9 +348,12 @@ def apply_tidal_datum_correction(
     shift_smoothing_sigma_vertices=3.0,
     robust_slope_window_px=0,
     robust_slope_percentile=50.0,
+    slope_source="dem",
+    beach_slope_percent=2.25,
+    beach_slope_reference_range_percent=(1.5, 3.0),
 ):
     """
-    Shift an instantaneous shoreline toward a target vertical datum using DEM slope.
+    Shift an instantaneous shoreline toward a target vertical datum using a configurable beach slope.
     """
     correction = apply_tidal_level_normalization(
         shorelines,
@@ -322,6 +369,9 @@ def apply_tidal_datum_correction(
         shift_smoothing_sigma_vertices=shift_smoothing_sigma_vertices,
         robust_slope_window_px=robust_slope_window_px,
         robust_slope_percentile=robust_slope_percentile,
+        slope_source=slope_source,
+        beach_slope_percent=beach_slope_percent,
+        beach_slope_reference_range_percent=beach_slope_reference_range_percent,
     )
     metadata = dict(correction["metadata"])
     metadata["tide_level_m"] = float(tide_level)

@@ -25,11 +25,11 @@ DEFAULT_OUTPUT = PAPER_ROOT / "paper_preview.html"
 
 
 FIGURE_CAPTIONS = {
-    "fig01_study_area_and_data.png": "Fig. 1. Study area and four-case input audit.",
+    "fig01_study_area_and_data.png": "Fig. 1. Study area, Viet Nam locator, and five Sentinel-2 RGB inputs in a 3×2 arrangement.",
     "fig02_processing_workflow.png": "Fig. 2. Implemented workflow applied independently to four target acquisitions.",
-    "fig03_representative_outputs.png": "Fig. 3. Four-case processing-output matrix: AWEI_sh-only candidate versus selected temporal-guided output.",
-    "fig04_method_and_tide_comparison.png": "Fig. 4. Four-case fragmentation, tide-level, correction-magnitude, and audit diagnostics.",
-    "fig05_tidal_sensitivity_and_uncertainty.png": "Fig. 5. Tidal sensitivity with four-case execution audit.",
+    "fig03_representative_outputs.png": "Fig. 3. Four-row, four-case processing matrix: RGB input, categorical mask evidence with the AWEI_sh candidate, normalized temporal guidance, and the provenance-colored final shoreline.",
+    "fig04_method_and_tide_comparison.png": "Fig. 4. Four-case fragmentation, modelled water-level, correction-magnitude, and audit diagnostics.",
+    "fig05_tidal_sensitivity_and_uncertainty.png": "Fig. 5. Modelled water-level sensitivity with four-case execution audit.",
     "fig06_operational_upgrade_framework.png": "Fig. 6. Proposed operational extension; not implemented in the current repository.",
     "fig07_four_case_awei_evidence.png": "Fig. 7. Four independent final AWEI_sh outputs.",
 }
@@ -272,7 +272,7 @@ a {{ color:#1e5f9d; }}
 </head>
 <body>
 <main class="paper">
-<h1>Cloud-Robust and Tide-Normalized Sentinel-2 Shoreline Mapping Using AWEI_sh and Temporal Morphology Guidance</h1>
+<h1>Cloud-Gap-Aware Sentinel-2 Shoreline Mapping Using AWEI_sh and Temporal Morphology Guidance</h1>
 <div class="subtitle">A Four-Case Demonstration in Da Nang, Viet Nam · manuscript drafting preview</div>
 <div class="status"><strong>Draft evidence status.</strong> Four archived target acquisitions are rendered as separate executions. The figures demonstrate workflow behavior and correction diagnostics; independent positional accuracy, erosion rates, and operational priorities remain unvalidated or proposed.</div>
 {content}

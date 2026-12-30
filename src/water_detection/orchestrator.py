@@ -124,6 +124,7 @@ def _method_output_paths(output_root, method_name, scene_id=None, file_stem=None
         "tidal_correction_metrics": scene_root / "png" / f"{stem}_tidal_correction_metrics.png",
         "metadata": scene_root / "json" / f"{stem}_metadata.json",
         "vector_geojson": scene_root / "geojson" / f"{vector_stem}.geojson",
+        "provenance_geojson": scene_root / "geojson" / f"{vector_stem}_provenance.geojson",
     }
 
 
@@ -222,6 +223,11 @@ def _apply_tidal_datum_correction_to_result(
             shift_smoothing_sigma_vertices=config.get("shift_smoothing_sigma_vertices", 3.0),
             robust_slope_window_px=config.get("robust_slope_window_px", 0),
             robust_slope_percentile=config.get("robust_slope_percentile", 50.0),
+            slope_source=config.get("slope_source", "fixed"),
+            beach_slope_percent=config.get("beach_slope_percent", 2.25),
+            beach_slope_reference_range_percent=config.get(
+                "beach_slope_reference_range_percent", [1.5, 3.0]
+            ),
         )
         updated["shorelines"] = correction["shorelines"]
         tide_metadata.update(correction["metadata"])
@@ -298,6 +304,11 @@ def _normalize_reference_result_to_target_tide(
         shift_smoothing_sigma_vertices=config.get("shift_smoothing_sigma_vertices", 3.0),
         robust_slope_window_px=config.get("robust_slope_window_px", 0),
         robust_slope_percentile=config.get("robust_slope_percentile", 50.0),
+        slope_source=config.get("slope_source", "fixed"),
+        beach_slope_percent=config.get("beach_slope_percent", 2.25),
+        beach_slope_reference_range_percent=config.get(
+            "beach_slope_reference_range_percent", [1.5, 3.0]
+        ),
     )
     metadata.update(correction["metadata"])
     updated_reference["shorelines"] = correction["shorelines"]
@@ -1351,6 +1362,7 @@ def _bridge_shorelines_with_guide(
         "min_clear_ratio_for_support_check": float(min_clear_ratio_for_support_check),
         "dropped_unsupported_clear_bridges": 0,
         "mean_unsupported_clear_ratio": 0.0,
+        "bridge_events": [],
     }
     if len(refined) < 2 or not guides:
         metadata["reason"] = "No target/guide segments available for guided bridging."
@@ -1395,7 +1407,7 @@ def _bridge_shorelines_with_guide(
                     oriented_a, oriented_b = _orient_for_bridge(refined[idx_a], refined[idx_b], mode)
                     p0 = np.asarray(oriented_a[-1], dtype=np.float32)
                     p1 = np.asarray(oriented_b[0], dtype=np.float32)
-                    for guide_line in guide_lines:
+                    for guide_index, guide_line in enumerate(guide_lines, start=1):
                         point0 = Point(float(p0[0]), float(p0[1]))
                         point1 = Point(float(p1[0]), float(p1[1]))
                         endpoint_distance = max(guide_line.distance(point0), guide_line.distance(point1))
@@ -1444,6 +1456,8 @@ def _bridge_shorelines_with_guide(
                                 "bridge": bridge_path,
                                 "cloud_ratio": cloud_ratio,
                                 "bridge_length_m": bridge_length * pixel_size_m,
+                                "endpoint_distance_m": endpoint_distance * pixel_size_m,
+                                "guide_index": guide_index,
                                 "unsupported_clear_ratio": unsupported_clear_ratio,
                             }
 
@@ -1463,6 +1477,24 @@ def _bridge_shorelines_with_guide(
         bridge_lengths_m.append(best["bridge_length_m"])
         unsupported_clear_ratios.append(best["unsupported_clear_ratio"])
         metadata["merged_pairs"] += 1
+        metadata["bridge_events"].append(
+            {
+                "event_id": f"bridge_{len(metadata['bridge_events']) + 1:03d}",
+                "decision": "ACCEPTED_GUIDE_BRIDGE",
+                "guide_segment_id": f"reference_segment_{best['guide_index']:03d}",
+                "input_segment_indices": [int(idx_a), int(idx_b)],
+                "endpoint_distance_m": float(best["endpoint_distance_m"]),
+                "bridge_length_m": float(best["bridge_length_m"]),
+                "cloud_ratio": float(best["cloud_ratio"]),
+                "unsupported_clear_ratio": float(best["unsupported_clear_ratio"]),
+                "criteria": {
+                    "max_endpoint_distance_m": float(max_endpoint_distance_m),
+                    "max_bridge_length_m": float(max_bridge_length_m),
+                    "min_cloud_bridge_ratio": float(min_cloud_bridge_ratio),
+                    "max_unsupported_clear_ratio": float(max_unsupported_clear_ratio),
+                },
+            }
+        )
         merged_any = True
 
     refined.sort(key=lambda item: len(item), reverse=True)
@@ -1608,6 +1640,10 @@ def _apply_temporal_reference_guide(
         "dropped_unanchored_supplement_segments": 0,
         "dropped_low_openness_clear_supplement_segments": 0,
         "dropped_tide_mismatched_clear_supplement_segments": 0,
+        "candidate_supplement_segments": 0,
+        "gap_decisions": [],
+        "segment_provenance": [],
+        "provenance_scope": "RUNTIME_TEMPORAL_GUIDE_DECISION_TRACE",
         "reference": reference_metadata or {},
         "reference_tide_normalization": reference_tide_normalization,
     }
@@ -1654,6 +1690,13 @@ def _apply_temporal_reference_guide(
     )
     current_shorelines = bridge["shorelines"]
     metadata["bridge"] = bridge["metadata"]
+    metadata["gap_decisions"].extend(
+        {
+            **event,
+            "stage": "INITIAL_TARGET_GUIDE_BRIDGE",
+        }
+        for event in bridge["metadata"].get("bridge_events", [])
+    )
 
     existing_mask = _rasterize_shoreline_vertices(current_shorelines, clear_mask.shape)
     if np.any(existing_mask):
@@ -1670,11 +1713,13 @@ def _apply_temporal_reference_guide(
         clear_transition_supplement_mask = np.zeros_like(clear_mask, dtype=bool)
     supplement_mask = cloud_supplement_mask | clear_transition_supplement_mask
 
-    supplements = _split_reference_segments_by_mask(
+    candidate_supplements = _split_reference_segments_by_mask(
         reference_shorelines,
         supplement_mask,
         min_points=supplement_min_points,
     )
+    metadata["candidate_supplement_segments"] = len(candidate_supplements)
+    supplements = candidate_supplements
     pixel_size_m = estimate_profile_pixel_size(scene_inputs.get("profile"))
     max_anchor_distance_px = float(max_supplement_anchor_distance_m) / max(pixel_size_m, 1e-6)
     supplements, dropped_unanchored = _filter_segments_by_anchor_distance(
@@ -1742,6 +1787,13 @@ def _apply_temporal_reference_guide(
     if post_bridge["metadata"].get("applied", False):
         current_shorelines = post_bridge["shorelines"]
     metadata["post_supplement_bridge"] = post_bridge["metadata"]
+    metadata["gap_decisions"].extend(
+        {
+            **event,
+            "stage": "POST_SUPPLEMENT_GUIDE_BRIDGE",
+        }
+        for event in post_bridge["metadata"].get("bridge_events", [])
+    )
 
     metadata["supplement_segments"] = len(supplements)
     metadata["dropped_unanchored_supplement_segments"] = int(dropped_unanchored)
@@ -1755,7 +1807,108 @@ def _apply_temporal_reference_guide(
         _sample_mask_ratio_along_coords(clear_transition_supplement_mask, segment) >= 0.5
         for segment in supplements
     )
+    for supplement_index, segment in enumerate(supplements, start=1):
+        cloud_ratio = _sample_mask_ratio_along_coords(cloud_supplement_mask, segment)
+        clear_ratio = _sample_mask_ratio_along_coords(clear_transition_supplement_mask, segment)
+        source_class = (
+            "REFERENCE_SUPPLEMENT_CLOUD"
+            if cloud_ratio >= 0.5
+            else "REFERENCE_SUPPLEMENT_CLEAR_TRANSITION"
+            if clear_ratio >= 0.5
+            else "REFERENCE_SUPPLEMENT_MIXED"
+        )
+        anchor_distances = _sample_array_at_coords(distance_to_existing, segment)
+        metadata["gap_decisions"].append(
+            {
+                "event_id": f"supplement_{supplement_index:03d}",
+                "stage": "REFERENCE_SUPPLEMENT_FILTER",
+                "decision": "ACCEPTED_REFERENCE_SUPPLEMENT",
+                "source_class": source_class,
+                "reference_segment_id": f"reference_segment_{supplement_index:03d}",
+                "cloud_ratio": float(cloud_ratio),
+                "clear_transition_ratio": float(clear_ratio),
+                "max_anchor_distance_m": float(np.nanmax(anchor_distances) * pixel_size_m)
+                if anchor_distances.size and np.any(np.isfinite(anchor_distances))
+                else 0.0,
+                "criteria": {
+                    "min_points": int(supplement_min_points),
+                    "max_supplement_anchor_distance_m": float(max_supplement_anchor_distance_m),
+                    "allow_clear_supplement": bool(allow_clear_supplement),
+                },
+            }
+        )
+    for dropped_index in range(int(dropped_unanchored)):
+        metadata["gap_decisions"].append(
+            {
+                "event_id": f"supplement_rejected_anchor_{dropped_index + 1:03d}",
+                "stage": "REFERENCE_SUPPLEMENT_FILTER",
+                "decision": "REJECTED_REFERENCE_SUPPLEMENT",
+                "reason": "ANCHOR_DISTANCE_EXCEEDED",
+                "criteria": {"max_supplement_anchor_distance_m": float(max_supplement_anchor_distance_m)},
+            }
+        )
+    for dropped_index in range(int(dropped_tide_mismatched_clear)):
+        metadata["gap_decisions"].append(
+            {
+                "event_id": f"supplement_rejected_tide_{dropped_index + 1:03d}",
+                "stage": "REFERENCE_SUPPLEMENT_FILTER",
+                "decision": "REJECTED_REFERENCE_SUPPLEMENT",
+                "reason": "TIDE_MISMATCHED_CLEAR_TRANSITION",
+            }
+        )
+    for dropped_index in range(int(dropped_low_openness_clear)):
+        metadata["gap_decisions"].append(
+            {
+                "event_id": f"supplement_rejected_openness_{dropped_index + 1:03d}",
+                "stage": "REFERENCE_SUPPLEMENT_FILTER",
+                "decision": "REJECTED_REFERENCE_SUPPLEMENT",
+                "reason": "LOW_LOCAL_WATER_OPENNESS",
+            }
+    )
     metadata["output_segments"] = len(current_shorelines)
+    target_support_mask = _dilate_mask(
+        _rasterize_shoreline_vertices(target_shorelines, clear_mask.shape),
+        2,
+    )
+    segment_provenance = []
+    for segment_index, segment in enumerate(current_shorelines, start=1):
+        coords = np.asarray(segment, dtype=np.float32)
+        target_ratio = _sample_mask_ratio_along_coords(target_support_mask, coords)
+        cloud_ratio = _sample_mask_ratio_along_coords(bridge_mask, coords)
+        clear_transition_ratio = _sample_mask_ratio_along_coords(
+            clear_transition_supplement_mask,
+            coords,
+        )
+        if target_ratio >= 0.75 and cloud_ratio < 0.25:
+            source_class = "OBSERVED_TARGET"
+            source_scene_role = "target"
+        elif cloud_ratio >= 0.50:
+            source_class = "REFERENCE_RECONSTRUCTED_CLOUD"
+            source_scene_role = "reference"
+        elif clear_transition_ratio >= 0.50:
+            source_class = "REFERENCE_RECONSTRUCTED_CLEAR_TRANSITION"
+            source_scene_role = "reference"
+        else:
+            source_class = "MIXED_TARGET_REFERENCE"
+            source_scene_role = "target_and_reference"
+        segment_provenance.append(
+            {
+                "segment_id": f"temporal_segment_{segment_index:03d}",
+                "source_class": source_class,
+                "source_scene_role": source_scene_role,
+                "vertex_count": int(len(coords)),
+                "target_support_ratio": float(target_ratio),
+                "cloud_influence_ratio": float(cloud_ratio),
+                "clear_transition_ratio": float(clear_transition_ratio),
+                "decision": "RETAINED_IN_TEMPORAL_OUTPUT",
+                "normalization_stage": (
+                    "REFERENCE_TO_TARGET_TIDE"
+                    if reference_tide_normalization.get("applied")
+                    else "NONE"
+                ),
+            }
+        )
+    metadata["segment_provenance"] = segment_provenance
     metadata["applied"] = bool(
         bridge["metadata"].get("applied", False)
         or supplements
@@ -3361,6 +3514,68 @@ def save_method_artifacts(scene_inputs, result, output_root, scene_id=None, file
             result.get("shorelines", []),
             scene_inputs["profile"],
             outputs["vector_geojson"],
+        )
+        # Preserve the runtime decision trace alongside the final geometry.
+        # The ordinary shoreline writer intentionally has no method-specific
+        # properties, so provenance is emitted as a companion GeoJSON.
+        postprocess = result.get("postprocess") or {}
+        provenance = list(postprocess.get("segment_provenance") or [])
+        if not provenance:
+            # The temporal guide owns its trace under its metadata key. Keep
+            # this lookup generic so future post-processing stages can expose
+            # the same contract without duplicating geometry writers.
+            for stage_metadata in postprocess.values():
+                if isinstance(stage_metadata, dict) and stage_metadata.get("segment_provenance"):
+                    provenance = list(stage_metadata["segment_provenance"])
+                    break
+        if not provenance:
+            provenance = [
+                {
+                    "segment_id": f"segment_{index:03d}",
+                    "source_class": "OBSERVED_TARGET_CANDIDATE",
+                    "source_scene_role": "target",
+                    "decision": "RETAINED_IN_TARGET_OUTPUT",
+                    "provenance_status": "RUNTIME_TARGET_EXTRACTION_TRACE",
+                }
+                for index, _ in enumerate(result.get("shorelines", []) or [], start=1)
+            ]
+        features = []
+        transform = scene_inputs["profile"]["transform"]
+        crs = str(scene_inputs["profile"].get("crs"))
+        for index, segment in enumerate(result.get("shorelines", []) or [], start=1):
+            coords = np.asarray(segment, dtype=np.float32)
+            if coords.ndim != 2 or coords.shape[0] < 2:
+                continue
+            world_coords = [list(transform * (float(x), float(y))) for x, y in coords]
+            record = dict(provenance[index - 1]) if index <= len(provenance) else {
+                "segment_id": f"segment_{index:03d}",
+                "source_class": "RUNTIME_FINAL_SEGMENT_UNMAPPED",
+                "source_scene_role": "unknown",
+                "decision": "RETAINED_IN_FINAL_OUTPUT",
+                "provenance_status": "RUNTIME_GEOMETRY_NOT_PRESENT_IN_PREVIOUS_STAGE_TRACE",
+            }
+            record.setdefault("segment_id", f"segment_{index:03d}")
+            record["final_segment_index"] = index
+            record.setdefault("provenance_status", "RUNTIME_DECISION_TRACE")
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": record,
+                    "geometry": {"type": "LineString", "coordinates": world_coords},
+                }
+            )
+        outputs["provenance_geojson"].parent.mkdir(parents=True, exist_ok=True)
+        outputs["provenance_geojson"].write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "name": "shoreline_runtime_provenance",
+                    "crs": {"type": "name", "properties": {"name": crs}},
+                    "features": features,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
     except Exception as e:
         import logging

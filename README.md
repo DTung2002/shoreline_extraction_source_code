@@ -9,6 +9,10 @@ This repo now exposes two separate Docker Compose workflows:
 
 Create these files in the project root.
 
+Copy `.env.copernicus.example` to `.env.copernicus` and set your Copernicus
+credentials locally. `.env` and `.env.copernicus` are machine-local files and
+must not be committed. The example file contains placeholders only.
+
 `.env`
 
 ```env
@@ -43,7 +47,7 @@ the default remains `data/output` for backward compatibility.
 For four cases or more, use the sequential batch runner:
 
 ```powershell
-\.\scripts\setup_environment.ps1
+.\scripts\setup_environment.ps1
 py scripts/run_batch_pipeline.py --manifest docs/paper/other/batch_cases_2026.csv --output-root data/output_batch --resume --continue-on-error
 ```
 
@@ -75,14 +79,16 @@ observation CSV from `TIDE_OBSERVATION_CSV`, then Open-Meteo Marine
 `sea_level_height_msl`, then a configured pyTMD model, and only then the
 low-quality harmonic fallback. If the configured `--dem-path` is missing, the
 pipeline falls back to the Copernicus DEM cache so tidal datum correction can
-still use a DEM-supported local slope.
+still use the DEM for coastal-elevation filtering and shoreline-normal orientation.
 
 When Open-Meteo Marine is used, the same API request also stores sea-state
 diagnostics (`wave_height`, `wave_period`, swell/wind-wave height, and current
-velocity) in the shoreline metadata. The tidal shift uses a robust local beach
-slope by default: `--tidal-slope-window-px 2` and
-`--tidal-slope-percentile 50` estimate a median DEM slope in a local window
-instead of trusting one potentially noisy DEM pixel.
+velocity) in the shoreline metadata. The tidal shift uses the empirical Da Nang
+beach-slope midpoint (2.25%, with a 1.5--3% reference range) by default, rather
+than using the noisy pixel-scale GLO-30 gradient in `x = delta_z / slope`.
+Use `--beach-slope-percent` to change the fixed value, or explicitly select the
+legacy DEM-based estimate with `--tidal-slope-source dem` together with
+`--tidal-slope-window-px 2` and `--tidal-slope-percentile 50`.
 
 For highest-accuracy local validation, provide a tide-gauge CSV with columns
 like:
@@ -186,6 +192,145 @@ data/output/tidal_test/tidal_correction_report.json
 ```
 
 Use this when you want to validate just the tidal normalization logic without running the full acquisition pipeline.
+
+To export the focused report describing the DEM-role separation update, after
+running the isolated tidal test and the related tests, use:
+
+```powershell
+py scripts/export_dem_role_separation_docx.py
+```
+
+The report is written to
+`docs/paper/other/output/dem_role_separation_update_2026.docx`. It records the
+fixed 2.25% beach-slope configuration, the retained DEM normal/elevation roles,
+the test results, and the fact that FABDEM and spatial smoothing remain disabled
+in the baseline.
+
+## Synthetic Validation and Ablation
+
+Run the comprehensive, network-free synthetic benchmark with:
+
+```powershell
+py scripts/run_synthetic_validation.py --output-dir data/output/synthetic_validation
+```
+
+The runner masks a known clean shoreline with large blocks, shoreline-following
+bands, and scattered clouds. It evaluates AWEI_sh-only, temporal supplementation
+without water-level normalization, and the full reference-to-target normalized
+branch on identical masks. It writes MAE, RMSE, signed bias, absolute P95,
+cross-shore offsets, transect coverage, fragmentation $ΔK$, continuity, ablation
+effect sizes, and slope/DEM sensitivity tables and plots. Use
+`--scene-npz <file>` to replay the same masks on a clean scene export. An NPZ
+without an independently surveyed `truth_shoreline` is explicitly labelled as a
+clean-scene proxy.
+
+The NPZ interface requires `water_score` (2-D); optional arrays include
+`truth_shoreline` (N×2 pixel coordinates), `reference_water_score`, `dem_data`,
+`vis_rgb`, `raw_rgb`, `clear_mask`, `nodata_mask`, and `land_mask`.
+
+For the archived 02/03/2026 scene output, the same runner accepts
+`--pipeline-output-root` and converts the projected GeoJSON truth proxy back
+to pixel coordinates:
+
+```powershell
+py scripts/run_synthetic_validation.py `
+  --pipeline-output-root data/output/synthetic_reference_20260917_spectral `
+  --truth-geojson data/output/synthetic_reference_20260917_spectral/postprocessing/geojson/target_awei_observed_shoreline.geojson `
+  --output-dir data/output/synthetic_validation_clear_scene_20260302
+```
+
+The archived spectral-mask run reports 99.7% native clear pixels. If a different
+archive has less than 95% native clear coverage, use
+`--allow-native-mask-repair` only after recording that repair in the provenance;
+the resulting scene is a clean-scene proxy rather than field truth.
+
+Outputs are written under `data/output/synthetic_validation/`. Synthetic truth
+validates processing geometry and controlled error propagation; it is not field
+validation and does not justify absolute shoreline-change claims.
+
+## Runtime Gap Decisions and Segment Provenance
+
+Replay the temporal-guide decision stage on the archived A--D rasters with:
+
+```powershell
+py scripts/build_runtime_provenance_audit.py `
+  --guide-only `
+  --output-dir docs/paper/other/output/runtime_provenance_guide_2026
+```
+
+The output contains aggregate per-gap decisions, direct bridge/supplement
+events, segment provenance, map-ready GeoJSON, and a manifest with scene IDs
+and replay resolution. This is a
+runtime replay of the current guide logic from archived rasters; it is not an
+independent shoreline truth set. Case D is recorded with bounded raster and
+reference-vertex decimation because the native bridge search is expensive.
+See `docs/paper/other/output/runtime_provenance_status_2026.md` for the exact
+scope and counts.
+
+Export the consolidated Word report with:
+
+```powershell
+py scripts/export_validation_summary_docx.py
+```
+
+The report is written to
+`docs/paper/other/output/shoreline_validation_summary_2026.docx`.
+
+## CoastSat / SAET Common Benchmark Harness
+
+The repository does not silently install or invoke external shoreline packages.
+Build the manifest from the archived A--D runs and the same AOI/environment:
+
+```powershell
+py scripts/build_real_case_benchmark_manifest.py
+```
+
+This records the actual target scene IDs and the shared 2026-03-02 temporal
+guide. The four AOI-cropped STAC inputs can be prepared automatically with:
+
+```powershell
+py scripts/prepare_coastsat_stac_inputs.py
+```
+
+This writes B02/B03/B04/B08, SCL, an RGB composite, AOI GeoJSON, and scene
+metadata under `data/output/coastsat_stac_inputs/case_A..D/`. The input crops
+are georeferenced to the common EPSG:32648, 10 m grid. An independent survey
+is still required, so `truth_geojson` remains empty.
+
+When Miniforge and a CoastSat source checkout are available, the local CoastSat
+core adapter can be run without Google Earth Engine:
+
+```powershell
+conda run --no-capture-output -n coastsat311 python scripts/run_coastsat_local_baseline.py `
+  --coastsat-source C:\path\to\CoastSat
+```
+
+It writes one `shoreline.geojson` per scene under
+`data/output/external_baseline_benchmark/coastsat/`. The adapter maps Sentinel-2
+L2A SCL cloud classes to CoastSat-compatible QA/cloud-probability inputs; its
+structural comparison remains separate from independent-truth accuracy.
+Then run the harness with a configured external command or precomputed output:
+
+```powershell
+py scripts/run_external_baseline_benchmark.py `
+  --coastsat-command 'your CoastSat command --scene-id "{scene_id}" --out "{predicted_geojson}"' `
+  --saet-command 'your SAET command --scene-id "{scene_id}" --out "{predicted_geojson}"'
+```
+
+Command templates may use `{scene_id}`, `{scene_path}`, `{truth_geojson}`,
+`{reference_geojson}`, `{pipeline_geojson}`, `{aoi_geojson}`, `{output_dir}`, and
+`{predicted_geojson}`. If only the
+temporal guide is available, the result is structure-only (fragmentation and
+continuity) and not positional accuracy; independent RTK/UAV/LiDAR truth is
+required for the `SCORED` accuracy status. The harness scores both methods with
+the same truth transects and reports $ΔK$ and continuity. Missing commands or
+outputs are recorded as `NOT_RUN`; they are never treated as evidence of
+superiority.
+
+The local CoastSat core has now produced A--D outputs. CoastSat rows are
+`STRUCTURAL_SCORED_REFERENCE_ONLY` against the temporal guide; SAET remains
+`NOT_RUN_MISSING_COMMAND_OR_OUTPUT`. No positional accuracy or superiority
+claim is permitted until independent truth is supplied.
 
 ## What the Full Pipeline Does
 

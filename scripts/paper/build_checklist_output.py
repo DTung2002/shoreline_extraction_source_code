@@ -22,7 +22,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 BATCH = ROOT / "data" / "output_batch"
 OUTPUT = ROOT / "docs" / "paper" / "other" / "output"
-OLD_OUTPUT = ROOT / "docs" / "paper" / "other" / ".output_pruned" / "reset_before_checklist_20260913"
 GENERATED = ROOT / "docs" / "paper" / "other" / "generated"
 
 CASES = (
@@ -962,15 +961,20 @@ def copy_paper_assets(cases: list[dict]) -> None:
             },
         )
 
-    for name in (
-        "paper_fig01_study_area_and_data.png", "paper_fig02_processing_workflow.png",
-        "paper_fig03_representative_outputs.png", "paper_fig04_method_and_tide_comparison.png",
-        "paper_fig05_tidal_sensitivity_and_uncertainty.png", "paper_fig06_operational_upgrade_framework.png",
-        "paper_fig07_four_case_awei_evidence.png",
-    ):
-        copy_file(OLD_OUTPUT / name, name)
-    copy_file(OLD_OUTPUT / "paper_asset_manifest.json", "paper_asset_manifest.json")
-    copy_file(OLD_OUTPUT / "paper_tables_2026.md", "paper_tables_2026.md")
+    figure_names = (
+        "fig01_study_area_and_data.png", "fig02_processing_workflow.png",
+        "fig03_representative_outputs.png", "fig04_method_and_tide_comparison.png",
+        "fig05_tidal_sensitivity_and_uncertainty.png", "fig06_operational_upgrade_framework.png",
+        "fig07_four_case_awei_evidence.png",
+    )
+    for name in figure_names:
+        copy_file(ROOT / "docs" / "paper" / "figures" / name, f"paper_{name}")
+    copy_file(ROOT / "docs" / "paper" / "asset_manifest.json", "paper_asset_manifest.json")
+    table_root = ROOT / "docs" / "paper" / "tables"
+    table_blocks = ["# Paper tables 2026\n"]
+    for table_path in sorted(table_root.glob("table*.md")):
+        table_blocks.append(f"<!-- source: {table_path.name} -->\n\n{table_path.read_text(encoding='utf-8').rstrip()}\n")
+    (OUTPUT / "paper_tables_2026.md").write_text("\n".join(table_blocks), encoding="utf-8")
 
 
 def write_package_index() -> None:

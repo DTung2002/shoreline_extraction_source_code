@@ -334,6 +334,24 @@ def parse_args():
         help="Target vertical datum elevation in meters for final shoreline normalization.",
     )
     parser.add_argument(
+        "--tidal-slope-source",
+        choices=["fixed", "dem"],
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["slope_source"],
+        help=(
+            "Beach slope source for tidal horizontal shift. `fixed` uses the empirical Da Nang "
+            "beach-slope assumption; `dem` uses the local Copernicus/DEM gradient."
+        ),
+    )
+    parser.add_argument(
+        "--beach-slope-percent",
+        type=float,
+        default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["beach_slope_percent"],
+        help=(
+            "Empirical beach slope in percent used when --tidal-slope-source=fixed "
+            "(default: 2.25%%, midpoint of the 1.5--3%% Da Nang range)."
+        ),
+    )
+    parser.add_argument(
         "--min-tidal-slope-percent",
         type=float,
         default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["min_slope_percent"],
@@ -355,13 +373,19 @@ def parse_args():
         "--tidal-slope-window-px",
         type=float,
         default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["robust_slope_window_px"],
-        help="Half-window radius in pixels used to estimate robust local beach slope for tidal correction.",
+        help=(
+            "Half-window radius in pixels for the DEM slope estimate; used only when "
+            "--tidal-slope-source=dem."
+        ),
     )
     parser.add_argument(
         "--tidal-slope-percentile",
         type=float,
         default=DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["robust_slope_percentile"],
-        help="Percentile of DEM slope values inside the local window used for tidal correction.",
+        help=(
+            "Percentile of DEM slope values inside the local window; used only when "
+            "--tidal-slope-source=dem."
+        ),
     )
     parser.add_argument(
         "--max-reference-tide-delta-m",
@@ -874,6 +898,11 @@ def run_pipeline(args, logger):
         "tide_method": args.tide_method,
         "target_datum_m": float(args.target_datum_m),
         "reference_tide_normalization_enabled": True,
+        "slope_source": args.tidal_slope_source,
+        "beach_slope_percent": float(args.beach_slope_percent),
+        "beach_slope_reference_range_percent": list(
+            DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG["beach_slope_reference_range_percent"]
+        ),
         "min_slope_percent": float(args.min_tidal_slope_percent),
         "max_shift_m": float(args.max_tidal_shift_m),
         "max_reference_elevation_m": float(args.max_tidal_reference_elevation_m),
@@ -960,8 +989,10 @@ def run_pipeline(args, logger):
     )
     if datum_correction_config["enabled"]:
         logger.info(
-            "Final datum correction: target_datum=%.2f m | min_slope=%.2f%% | slope_window=%.1f px | slope_percentile=%.1f",
+            "Final datum correction: target_datum=%.2f m | slope_source=%s | beach_slope=%.2f%% | min_slope=%.2f%% | slope_window=%.1f px | slope_percentile=%.1f",
             datum_correction_config["target_datum_m"],
+            datum_correction_config["slope_source"],
+            datum_correction_config["beach_slope_percent"],
             datum_correction_config["min_slope_percent"],
             datum_correction_config["robust_slope_window_px"],
             datum_correction_config["robust_slope_percentile"],

@@ -751,6 +751,38 @@ def test_tidal_datum_correction_moves_high_tide_shoreline_seaward():
     assert np.all(shifted[:, 1] < shoreline[0][:, 1])
 
 
+def test_tidal_datum_correction_can_use_empirical_danang_beach_slope():
+    shoreline = [np.array([[40.0, 49.0], [60.0, 49.0], [80.0, 49.0]], dtype=np.float32)]
+    dem = np.zeros((120, 120), dtype=np.float32)
+    for row in range(dem.shape[0]):
+        dem[row, :] = (row - 50) * 0.10
+
+    profile = {
+        "transform": type("Transform", (), {"a": 10.0, "b": 0.0, "d": 0.0, "e": -10.0})(),
+    }
+
+    corrected = apply_tidal_datum_correction(
+        shoreline,
+        dem_data=dem,
+        profile=profile,
+        tide_level=1.0,
+        target_datum_m=0.0,
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+        slope_source="fixed",
+        beach_slope_percent=2.25,
+    )
+
+    metadata = corrected["metadata"]
+    assert metadata["applied"]
+    assert metadata["beach_slope_source"] == "fixed"
+    assert metadata["configured_beach_slope_percent"] == 2.25
+    assert metadata["morphological_warping"]["uses_dem_slope_for_shift"] is False
+    assert np.isclose(metadata["mean_local_slope_percent"], 2.25)
+    assert np.isclose(metadata["mean_theoretical_shift_m"], 1.0 / 0.0225)
+
+
 def test_tidal_datum_correction_smooths_sawtooth_shift_profile():
     shoreline = [np.array([[float(col), 50.0] for col in range(10, 90)], dtype=np.float32)]
     dem = np.zeros((120, 120), dtype=np.float32)

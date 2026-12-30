@@ -29,6 +29,13 @@ DEFAULT_TIDAL_DATUM_CORRECTION_CONFIG = {
     "tide_method": "auto",
     "target_datum_m": 0.0,
     "reference_tide_normalization_enabled": True,
+    # GLO-30 is retained for elevation filtering and normal orientation, but
+    # its pixel-scale gradient is too coarse/noisy to be the default beach
+    # slope in x = delta_z / slope.  Use the empirical Da Nang mid-point by
+    # default; set this to "dem" for a legacy DEM-slope run.
+    "slope_source": "fixed",
+    "beach_slope_percent": 2.25,
+    "beach_slope_reference_range_percent": [1.5, 3.0],
     "min_slope_percent": 1.0,
     "max_shift_m": 250.0,
     "max_reference_elevation_m": 20.0,

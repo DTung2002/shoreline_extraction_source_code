@@ -18,7 +18,7 @@ import math
 import re
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +49,31 @@ COLORS = {
     "pale_red": "#f8e9e6",
     "pale_purple": "#eeeaf8",
 }
+
+# Publication focus window for the small upper-west harbour.  Case A is the
+# visual reference requested for this area; the same off-focus contour in the
+# B--D archives is suppressed from Figure 3 only.  The archived rasters and
+# GeoJSON geometries are never modified.
+WESTERN_HARBOUR_FOCUS_BOX = (360, 0, 620, 450)  # x1, y1, x2, y2 on the 2672×1663 target grid
+
+
+def _harbour_focus_mask(size: tuple[int, int], case_index: int) -> Image.Image | None:
+    """Return the publication-only exclusion mask for the upper-west harbour."""
+    if case_index == 0:
+        return None
+    width, height = size
+    mask = Image.new("L", (width, height), 0)
+    x1, y1, x2, y2 = WESTERN_HARBOUR_FOCUS_BOX
+    ImageDraw.Draw(mask).rectangle((x1, y1, min(x2, width), min(y2, height)), fill=255)
+    return mask
+
+
+def _suppress_harbour_line(mask: Image.Image, case_index: int) -> Image.Image:
+    """Suppress the figure-only harbour contour for cases B–D."""
+    exclusion = _harbour_focus_mask(mask.size, case_index)
+    if exclusion is None:
+        return mask
+    return ImageChops.subtract(mask.convert("L"), exclusion)
 
 
 def _font_path(bold: bool = False) -> Path:
@@ -133,6 +158,11 @@ def rounded_panel(draw: ImageDraw.ImageDraw, box, fill=COLORS["white"], outline=
 
 def paste_cover(canvas: Image.Image, source_path: Path, box: tuple[int, int, int, int], pad: int = 0):
     source = Image.open(source_path).convert("RGB")
+    paste_cover_image(canvas, source, box, pad=pad)
+
+
+def paste_cover_image(canvas: Image.Image, source: Image.Image, box: tuple[int, int, int, int], pad: int = 0):
+    """Paste a PIL image into a box while preserving a full, cropped extent."""
     left, top, right, bottom = box
     width = max(1, right - left - 2 * pad)
     height = max(1, bottom - top - 2 * pad)
@@ -160,6 +190,298 @@ def paste_contain(canvas: Image.Image, source_path: Path, box: tuple[int, int, i
     x = left + (width - resized.width) // 2
     y = top + (height - resized.height) // 2
     canvas.paste(resized, (x, y))
+
+
+def _red_line_mask(source: Image.Image) -> Image.Image:
+    """Extract the red shoreline stroke from an existing rendered map."""
+    red, green, blue = source.convert("RGB").split()
+    red_gate = red.point(lambda value: 255 if value >= 125 else 0)
+    red_green_contrast = ImageChops.subtract(red, green).point(lambda value: 255 if value >= 45 else 0)
+    red_blue_contrast = ImageChops.subtract(red, blue).point(lambda value: 255 if value >= 45 else 0)
+    return ImageChops.multiply(red_gate, ImageChops.multiply(red_green_contrast, red_blue_contrast))
+
+
+def _line_overlay(base_path: Path, candidate_path: Path, final_path: Path) -> Image.Image:
+    """Build the bottom Figure 3 panel from the archived RGB and map outputs."""
+    base = Image.open(base_path).convert("RGB")
+    candidate = Image.open(candidate_path).convert("RGB").resize(base.size, Image.Resampling.BILINEAR)
+    final = Image.open(final_path).convert("RGB").resize(base.size, Image.Resampling.BILINEAR)
+    candidate_mask = _red_line_mask(candidate)
+    final_mask = _red_line_mask(final)
+    green_line = Image.new("RGB", base.size, "#35a46b")
+    red_line = Image.new("RGB", base.size, "#e53935")
+    overlay = Image.composite(green_line, base, candidate_mask)
+    return Image.composite(red_line, overlay, final_mask)
+
+
+def _classification_overlay_from_rasters(case: dict, case_index: int) -> Image.Image:
+    """Render a categorical mask panel from the archived batch rasters.
+
+    The previous Figure 3 used the RGB mask-overlay diagnostic as a proxy for
+    classification.  The batch archive retains the actual clear, land, nodata,
+    and water-score rasters, so the publication figure can show a consistent
+    categorical palette instead of mixing RGB colours with grey overlays.
+    """
+    batch_root = ROOT / "data" / "output_batch" / f"case_{_case_code(case_index)}"
+    raster_root = batch_root / "postprocessing" / "raster"
+    required = [raster_root / name for name in ("clear_mask.tif", "land_mask.tif", "nodata_mask.tif", "water_score.tif")]
+    missing = [str(path.relative_to(ROOT)) for path in required if not path.exists()]
+    if missing:
+        raise FileNotFoundError("Figure 3 classification inputs are missing:\n- " + "\n- ".join(missing))
+
+    import numpy as np
+    import rasterio
+
+    with rasterio.open(raster_root / "clear_mask.tif") as dataset:
+        clear = dataset.read(1) > 0
+    with rasterio.open(raster_root / "land_mask.tif") as dataset:
+        land_support = dataset.read(1) > 0
+    with rasterio.open(raster_root / "nodata_mask.tif") as dataset:
+        nodata = dataset.read(1) > 0
+    with rasterio.open(raster_root / "water_score.tif") as dataset:
+        water_score = dataset.read(1)
+
+    valid = ~nodata
+    water = valid & clear & (~land_support) & np.isfinite(water_score) & (water_score >= 0.5)
+    cloud = valid & (~clear)
+    land = ~(water | cloud)
+    classification = np.zeros((*water.shape, 3), dtype=np.uint8)
+    classification[water] = (25, 82, 178)       # water
+    classification[cloud] = (174, 174, 174)     # cloud / excluded clear mask
+    classification[land] = (0, 0, 0)             # land / nodata / unsupported
+    panel = Image.fromarray(classification, mode="RGB")
+
+    candidate = Image.open(case["png_root"] / "target_awei_shoreline_map.png").convert("RGB")
+    candidate_mask = _red_line_mask(candidate).resize(panel.size, Image.Resampling.BILINEAR)
+    candidate_mask = _suppress_harbour_line(candidate_mask, case_index)
+    red_line = Image.new("RGB", panel.size, "#e53935")
+    return Image.composite(red_line, panel, candidate_mask)
+
+
+def _classification_overlay(case: dict, case_index: int | None = None) -> Image.Image:
+    """Render only the archived AWEI_sh-only shoreline on target RGB."""
+    if case_index is None:
+        raise ValueError("case_index is required to render the target candidate panel")
+    panel = Image.open(case["png_root"] / "phase1_aoi_rgb.png").convert("RGBA")
+    candidate = Image.open(case["png_root"] / "target_awei_shoreline_map.png").convert("RGB")
+    candidate_mask = _red_line_mask(candidate).resize(panel.size, Image.Resampling.BILINEAR)
+    candidate_mask = _suppress_harbour_line(candidate_mask, case_index)
+    red_line = Image.new("RGBA", panel.size, (229, 57, 53, 255))
+    return Image.composite(red_line, panel, candidate_mask).convert("RGB")
+
+
+def _geojson_line_features(path: Path) -> list[tuple[dict, list[list[float]]]]:
+    """Read LineString features while preserving their feature properties."""
+    payload = load_json(path)
+    output = []
+    for feature in payload.get("features", []):
+        geometry = feature.get("geometry") or {}
+        properties = feature.get("properties") or {}
+        if geometry.get("type") == "LineString":
+            output.append((properties, geometry.get("coordinates", [])))
+        elif geometry.get("type") == "MultiLineString":
+            for coordinates in geometry.get("coordinates", []):
+                output.append((properties, coordinates))
+    return output
+
+
+def _final_provenance_segments(case: dict, case_index: int) -> list[tuple[str, list[list[float]]]]:
+    """Return final shoreline pieces classified for the bottom Figure 3 row.
+
+    The non-external package contains the same geometry/clear-mask inference
+    as an explicit audit artifact.  A local fallback keeps Figure 3 renderable
+    before that package is rebuilt.
+    """
+    provenance_path = (
+        PAPER_ROOT / "other" / "output"
+        / f"case_{_case_code(case_index)}_{case['target_date']}_modelled_provenance.geojson"
+    )
+    if provenance_path.exists():
+        segments = []
+        for properties, coordinates in _geojson_line_features(provenance_path):
+            source_class = str(properties.get("source_class") or "RECONSTRUCTED")
+            if len(coordinates) >= 2:
+                segments.append((source_class, coordinates))
+        if segments:
+            return segments
+
+    import numpy as np
+    import rasterio
+    from shapely.geometry import LineString, Point
+    from shapely.ops import unary_union
+
+    batch_root = ROOT / "data" / "output_batch" / f"case_{_case_code(case_index)}"
+    geojson_root = batch_root / "postprocessing" / "geojson"
+    final_features = _geojson_line_features(geojson_root / "postprocessed_shoreline.geojson")
+    observed_features = _geojson_line_features(geojson_root / "target_awei_observed_shoreline.geojson")
+    observed_lines = [LineString(coordinates) for _, coordinates in observed_features if len(coordinates) >= 2]
+    observed_union = unary_union(observed_lines) if observed_lines else None
+    if not final_features:
+        return []
+
+    output = []
+    with rasterio.open(batch_root / "postprocessing" / "raster" / "clear_mask.tif") as clear_dataset:
+        clear = clear_dataset.read(1).astype(bool)
+        pixel_size = max(abs(float(clear_dataset.transform.a)), abs(float(clear_dataset.transform.e)))
+        for _, coordinates in final_features:
+            coords = np.asarray(coordinates, dtype=float)
+            labels = []
+            for x, y in coords:
+                if observed_union is not None and observed_union.distance(Point(float(x), float(y))) <= 1.5 * pixel_size:
+                    labels.append("OBSERVED")
+                    continue
+                row, col = clear_dataset.index(float(x), float(y))
+                row = int(np.clip(row, 0, clear.shape[0] - 1))
+                col = int(np.clip(col, 0, clear.shape[1] - 1))
+                labels.append("RECONSTRUCTED_CLEAR_TRANSITION" if clear[row, col] else "RECONSTRUCTED_CLOUD")
+
+            # Match the documented offline supplement inference: remove an
+            # isolated one-vertex label flip before splitting the line.
+            for index in range(1, len(labels) - 1):
+                if labels[index - 1] == labels[index + 1] != labels[index]:
+                    labels[index] = labels[index - 1]
+            start = 0
+            while start < len(coords) - 1:
+                end = start + 1
+                while end < len(coords) - 1 and labels[end] == labels[start]:
+                    end += 1
+                segment = coords[start:end + 1]
+                if len(segment) >= 2:
+                    output.append((labels[start], segment.tolist()))
+                start = end
+    return output
+
+
+def _final_provenance_panel(case: dict, case_index: int) -> Image.Image:
+    """Draw final observed and connected shoreline pieces on target RGB."""
+    import rasterio
+
+    panel = Image.open(case["png_root"] / "phase1_aoi_rgb.png").convert("RGBA")
+    raster_root = ROOT / "data" / "output_batch" / f"case_{_case_code(case_index)}" / "postprocessing" / "raster"
+    segments = _final_provenance_segments(case, case_index)
+    projected = []
+    with rasterio.open(raster_root / "dem.tif") as grid:
+        for source_class, coordinates in segments:
+            points = []
+            for x, y in coordinates:
+                row, col = grid.index(float(x), float(y))
+                if 0 <= row < panel.height and 0 <= col < panel.width:
+                    points.append((int(col), int(row)))
+            if len(points) >= 2:
+                if case_index > 0:
+                    x1, y1, x2, y2 = WESTERN_HARBOUR_FOCUS_BOX
+                    inside = sum(x1 <= x < x2 and y1 <= y < y2 for x, y in points)
+                    if inside >= max(2, int(0.6 * len(points))):
+                        continue
+                color = (229, 57, 53, 255) if source_class == "OBSERVED" else (46, 139, 87, 255)
+                projected.append((color, points))
+
+    draw = ImageDraw.Draw(panel)
+    # A narrow dark keyline preserves both colors over bright clouds and dark
+    # water after the panel is reduced to an IEEE column width.
+    for _, points in projected:
+        draw.line(points, fill=(18, 28, 36, 230), width=18, joint="curve")
+    for color, points in projected:
+        draw.line(points, fill=color, width=11, joint="curve")
+    return panel.convert("RGB")
+
+
+def _temporal_guidance_panel(case: dict, case_index: int) -> Image.Image:
+    """Render the normalized reference guide on the exact target RGB grid.
+
+    ``postprocessed_water_score_map.png`` is a target AWEI score field; it is
+    not the temporal reference guide.  The guide is stored as shoreline
+    vertices in the shared reference cache and is normalized to the target
+    tide using the same DEM-supported implementation as the pipeline.  The
+    target RGB is used as the background so cloud positions remain pixel-wise
+    comparable with rows (a) and (d).
+    """
+    import numpy as np
+    import rasterio
+    import sys
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.postprocess.tidal_datum_correction import apply_tidal_level_normalization
+
+    batch_root = ROOT / "data" / "output_batch" / f"case_{_case_code(case_index)}"
+    raster_root = batch_root / "postprocessing" / "raster"
+    reference_scene_id = nested(case, "reference", "scene_id")
+    reference_cache = None
+    for candidate in sorted((ROOT / "data" / "cache" / "temporal_reference").glob("reference_*.json")):
+        payload = load_json(candidate)
+        if payload.get("reference_scene_id") == reference_scene_id:
+            reference_cache = payload
+            break
+    if reference_cache is None:
+        raise FileNotFoundError(
+            f"No cached temporal reference found for scene {reference_scene_id!r}."
+        )
+
+    reference_lines = [
+        np.asarray(segment, dtype=np.float32)
+        for segment in nested(reference_cache, "result", "shorelines", default=[])
+    ]
+    reference_norm = case.get("reference_norm") or {}
+    source_level = reference_norm.get("source_level_m")
+    target_level = reference_norm.get("target_level_m")
+    if source_level is None:
+        source_level = reference_norm.get("reference_tide_level_m")
+    if target_level is None:
+        target_level = reference_norm.get("target_tide_level_m")
+    if source_level is None or target_level is None:
+        raise ValueError(f"Incomplete reference-to-target tide metadata for case {case_index + 1}.")
+
+    with rasterio.open(raster_root / "dem.tif") as dem_dataset:
+        dem_data = dem_dataset.read(1)
+        profile = dem_dataset.profile.copy()
+
+    normalized = apply_tidal_level_normalization(
+        reference_lines,
+        dem_data=dem_data,
+        profile=profile,
+        source_level_m=source_level,
+        target_level_m=target_level,
+        normalization_stage="reference_to_target_tide",
+        normalization_target_label="target scene water level",
+        min_slope_percent=1.0,
+        max_shift_m=250.0,
+        max_reference_elevation_m=20.0,
+        shift_smoothing_sigma_vertices=float(reference_norm.get("shift_smoothing_sigma_vertices") or 3.0),
+        robust_slope_window_px=float(reference_norm.get("robust_slope_window_px") or 0.0),
+        robust_slope_percentile=float(reference_norm.get("robust_slope_percentile") or 50.0),
+    )
+
+    panel = Image.open(case["png_root"] / "phase1_aoi_rgb.png").convert("RGBA")
+    # Keep the observed AWEI_sh-only candidate as a thin orange comparator.
+    candidate = Image.open(case["png_root"] / "target_awei_shoreline_map.png").convert("RGB")
+    candidate_mask = _red_line_mask(candidate).resize(panel.size, Image.Resampling.BILINEAR)
+    candidate_mask = _suppress_harbour_line(candidate_mask, case_index)
+    candidate_line = Image.new("RGBA", panel.size, (230, 126, 34, 255))
+    panel = Image.composite(candidate_line, panel, candidate_mask)
+
+    # The green guide is drawn in target-grid pixel coordinates, so it cannot
+    # drift relative to the RGB scene or the final shoreline panel.
+    guide_layer = Image.new("RGBA", panel.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(guide_layer)
+    for segment in normalized["shorelines"]:
+        points = [
+            (int(round(float(x))), int(round(float(y))))
+            for x, y in np.asarray(segment)
+            if np.isfinite(x) and np.isfinite(y)
+        ]
+        if len(points) >= 2:
+            draw.line(points, fill=(46, 139, 87, 255), width=12, joint="curve")
+    if case_index > 0:
+        guide_layer.paste(
+            (0, 0, 0, 0),
+            (
+                WESTERN_HARBOUR_FOCUS_BOX[0], WESTERN_HARBOUR_FOCUS_BOX[1],
+                WESTERN_HARBOUR_FOCUS_BOX[2], WESTERN_HARBOUR_FOCUS_BOX[3],
+            ),
+        )
+    panel = Image.alpha_composite(panel, guide_layer)
+    return panel.convert("RGB")
 
 
 def _case_code(index: int) -> str:
@@ -241,7 +563,7 @@ def _draw_grouped_bar_chart(
 def _draw_case_audit_table(draw: ImageDraw.ImageDraw, box, cases: list[dict]):
     left, top, right, bottom = box
     draw.text((left + 82, top), "Four-run audit table", font=font(29, True), fill=COLORS["navy"])
-    headers = ["Case / date", "Tide m", "|Δ| m", "Shift mean / max", "Seg"]
+    headers = ["Case / date", "Level m", "|Δ| m", "Shift mean / max", "Seg"]
     columns = [left + 18, left + 152, left + 252, left + 345, left + 560]
     header_y = top + 53
     draw.rounded_rectangle((left + 10, header_y - 6, right - 10, header_y + 39), radius=8, fill=COLORS["pale_blue"])
@@ -425,78 +747,98 @@ def render_figure_01(run: dict, cases: list[dict]) -> Path:
     output = FIGURE_ROOT / "fig01_study_area_and_data.png"
     cases = cases[:4]
     display_case = cases[-1] if cases else run
-    canvas, draw = paper_canvas(
-        2400,
-        1400,
-        "Study area and four independent target acquisitions",
-        "Da Nang, central Viet Nam | the same AOI and reference scene support four separately processed target dates",
-    )
-    main_box = (70, 210, 1690, 1320)
-    locator_box = (1740, 210, 2330, 880)
-    info_box = (1740, 920, 2330, 1320)
-    rounded_panel(draw, main_box)
-    paste_cover(canvas, display_case["png_root"] / "phase1_aoi_rgb.png", (82, 222, 1678, 1308))
-    panel_tag(draw, (98, 238), "A")
+    reference_rgb = ROOT / "data" / "output" / "synthetic_reference_20260917" / "postprocessing" / "png" / "phase1_aoi_rgb.png"
+    if not reference_rgb.exists():
+        raise FileNotFoundError(f"Reference RGB input is missing: {reference_rgb.relative_to(ROOT)}")
 
-    # Readable map furniture. The image spans the configured geographic AOI.
-    draw.rounded_rectangle((115, 1165, 495, 1280), radius=14, fill="#ffffffdd", outline=COLORS["line"], width=2)
-    draw.text((140, 1183), "Da Nang metropolitan coast", font=font(24, True), fill=COLORS["ink"])
-    draw.text((140, 1223), "108.10-108.35 E | 16.04-16.19 N", font=font(19), fill=COLORS["muted"])
-    bar_x, bar_y, bar_w = 1320, 1242, 275
-    draw.line((bar_x, bar_y, bar_x + bar_w, bar_y), fill=COLORS["white"], width=12)
-    draw.line((bar_x, bar_y, bar_x + bar_w, bar_y), fill=COLORS["ink"], width=5)
-    draw.line((bar_x, bar_y - 12, bar_x, bar_y + 12), fill=COLORS["ink"], width=4)
-    draw.line((bar_x + bar_w, bar_y - 12, bar_x + bar_w, bar_y + 12), fill=COLORS["ink"], width=4)
-    draw.text((bar_x + 87, bar_y + 15), "5 km", font=font(21, True), fill=COLORS["white"], stroke_width=2, stroke_fill=COLORS["ink"])
-    draw.text((1575, 260), "N", font=font(26, True), fill=COLORS["white"], stroke_width=2, stroke_fill=COLORS["ink"])
-    draw_arrow(draw, (1592, 352), (1592, 293), fill=COLORS["white"], width=7)
+    # Figure 1 intentionally shows six equally sized items in a 3x2 grid:
+    # one locator map and the five actual RGB inputs used by the paper package.
+    # The RGB scenes retain their source colours; figure furniture is monochrome.
+    scene_cards = [
+        ("Reference", display_case["reference_date"], reference_rgb),
+        *[
+            (f"Target {_case_code(index)}", case["target_date"], case["png_root"] / "phase1_aoi_rgb.png")
+            for index, case in enumerate(cases)
+        ],
+    ]
+    figure_items = [("Viet Nam locator", "", None), *scene_cards]
 
-    rounded_panel(draw, locator_box)
-    panel_tag(draw, (1768, 235), "B")
-    draw.text((1850, 246), "National locator", font=font(30, True), fill=COLORS["ink"])
-    geojson_path = ROOT / "data" / "cache" / "vietnam_admin" / "boundary_english.geojson"
-    geojson = load_json(geojson_path)
-    map_area = (1780, 320, 2290, 825)
-    min_lon, max_lon, min_lat, max_lat = 102.0, 110.0, 8.0, 24.0
-
-    def project(lon, lat):
-        left, top, right, bottom = map_area
-        x = left + (lon - min_lon) / (max_lon - min_lon) * (right - left)
-        y = bottom - (lat - min_lat) / (max_lat - min_lat) * (bottom - top)
-        return x, y
-
-    for feature in geojson.get("features", []):
-        for line in _iter_coordinate_lines(feature.get("geometry") or {}):
-            projected = [project(float(point[0]), float(point[1])) for point in line if min_lon <= float(point[0]) <= max_lon and min_lat <= float(point[1]) <= max_lat]
-            if len(projected) >= 2:
-                draw.line(projected, fill="#8fa0ad", width=1)
-    aoi = (108.099976, 16.039877, 108.347168, 16.186317)
-    ax1, ay2 = project(aoi[0], aoi[1])
-    ax2, ay1 = project(aoi[2], aoi[3])
-    draw.rectangle((ax1 - 5, ay1 - 5, ax2 + 5, ay2 + 5), outline=COLORS["red"], width=7)
-    draw.ellipse((ax1 - 9, ay1 - 9, ax1 + 9, ay1 + 9), fill=COLORS["red"])
-    draw.text((ax1 - 148, ay1 - 43), "Da Nang", font=font(21, True), fill=COLORS["red"])
-
-    rounded_panel(draw, info_box, fill=COLORS["pale_green"], outline=COLORS["green"])
-    draw.text((1770, 945), "Batch input audit: 4 targets", font=font(27, True), fill=COLORS["green"])
+    width, height = 2400, 1600
+    canvas = Image.new("RGB", (width, height), "#ffffff")
+    draw = ImageDraw.Draw(canvas)
+    draw.text((70, 42), "Study area and five Sentinel-2 RGB inputs", font=font(54, True), fill="#111111")
     draw_wrapped(
         draw,
-        (1772, 985),
-        f"One shared reference: {display_case['reference_date']} | same AOI, grid, DEM and AWEI_sh settings.",
-        font(18),
-        COLORS["ink"],
-        520,
-        3,
+        (72, 112),
+        "Da Nang, central Viet Nam | one shared reference scene and four independently processed target acquisitions",
+        font(25),
+        "#444444",
+        width - 144,
+        5,
     )
-    y = 1038
-    for idx, case in enumerate(cases):
-        draw.rounded_rectangle((1770, y, 2302, y + 54), radius=9, fill=COLORS["white"], outline=COLORS["line"], width=2)
-        panel_tag(draw, (1780, y + 2), _case_code(idx), fill=[COLORS["blue"], COLORS["cyan"], COLORS["amber"], COLORS["purple"]][idx])
-        draw.text((1860, y + 12), case["target_date"], font=font(19, True), fill=COLORS["ink"])
-        draw.text((2075, y + 12), f"cloud {case['target_cloud_pct']:.1f}%", font=font(17), fill=COLORS["muted"])
-        draw.text((2075, y + 34), f"tide {_case_tide(case, 'target_tide_level_m'):.3f} m", font=font(17), fill=COLORS["ink"])
-        y += 60
-    draw.text((1772, 1292), "Output: 4 separate JSON/PNG audit trails", font=font(18, True), fill=COLORS["navy"])
+    draw.line((70, 172, width - 70, 172), fill="#111111", width=2)
+
+    card_width, card_height = 740, 610
+    card_positions = [
+        (70, 210), (830, 210), (1590, 210),
+        (70, 850), (830, 850), (1590, 850),
+    ]
+    card_outline = "#222222"
+    for index, ((title, date, image_path), (left, top)) in enumerate(zip(figure_items, card_positions)):
+        rounded_panel(
+            draw,
+            (left, top, left + card_width, top + card_height),
+            fill="#ffffff",
+            outline=card_outline,
+            radius=4,
+            width=2,
+        )
+        header = title if index == 0 else f"{title} | {date}"
+        draw.text((left + 24, top + 18), header, font=font(25, True), fill="#111111")
+        draw.line((left + 20, top + 58, left + card_width - 20, top + 58), fill="#555555", width=2)
+
+        if index == 0:
+            # The locator occupies the first cell and uses the same simple
+            # black-and-white map treatment as the five scene cards.
+            geojson_path = ROOT / "data" / "cache" / "vietnam_admin" / "boundary_english.geojson"
+            geojson = load_json(geojson_path)
+            map_area = (left + 65, top + 78, left + card_width - 65, top + 565)
+            min_lon, max_lon, min_lat, max_lat = 102.0, 110.0, 8.0, 24.0
+
+            def project(lon, lat):
+                map_left, map_top, map_right, map_bottom = map_area
+                x = map_left + (lon - min_lon) / (max_lon - min_lon) * (map_right - map_left)
+                y = map_bottom - (lat - min_lat) / (max_lat - min_lat) * (map_bottom - map_top)
+                return x, y
+
+            for feature in geojson.get("features", []):
+                for line in _iter_coordinate_lines(feature.get("geometry") or {}):
+                    projected = [
+                        project(float(point[0]), float(point[1]))
+                        for point in line
+                        if min_lon <= float(point[0]) <= max_lon and min_lat <= float(point[1]) <= max_lat
+                    ]
+                    if len(projected) >= 2:
+                        draw.line(projected, fill="#777777", width=2)
+            aoi = (108.099976, 16.039877, 108.347168, 16.186317)
+            ax1, ay2 = project(aoi[0], aoi[1])
+            ax2, ay1 = project(aoi[2], aoi[3])
+            draw.rectangle((ax1 - 6, ay1 - 6, ax2 + 6, ay2 + 6), outline="#111111", width=6)
+            draw.ellipse((ax1 - 10, ay1 - 10, ax1 + 10, ay1 + 10), fill="#111111")
+            draw.text((ax1 - 150, ay1 - 45), "Da Nang", font=font(24, True), fill="#111111")
+        else:
+            # Keep the original AOI aspect ratio so the satellite scenes are
+            # not cropped or surrounded by coloured design elements.
+            image_box = (left + 12, top + 74, left + card_width - 12, top + 520)
+            paste_contain(canvas, image_path, image_box, fill="#ffffff")
+            draw.rectangle(image_box, outline="#222222", width=2)
+
+    draw.text(
+        (70, 1520),
+        "Common Da Nang coastal AOI; the five RGB composites use the same geographic frame.",
+        font=font(20),
+        fill="#444444",
+    )
     canvas.save(output, quality=96)
     return output
 
@@ -507,7 +849,7 @@ def render_figure_02(cases: list[dict]) -> Path:
     canvas, draw = paper_canvas(
         2400,
         1460,
-        "Cloud-robust, tide-normalized shoreline workflow",
+        "Cloud-gap-aware shoreline workflow with modelled water-level correction",
         "Implemented processing path applied independently to four target acquisitions; the red callout identifies the required evaluation branch.",
     )
     draw.text((90, 185), "Batch execution proof", font=font(20, True), fill=COLORS["navy"])
@@ -530,9 +872,9 @@ def render_figure_02(cases: list[dict]) -> Path:
     ref_nodes = [
         ("Reference Sentinel-2", "A clearer acquisition supplies morphology only where target evidence is missing"),
         ("Reference extraction", "Same preprocessing, AWEI-derived water-score field and shoreline extraction"),
-        ("Water-level inputs", "Tide source hierarchy, sea-state diagnostics and DEM-supported slope"),
-        ("Tide normalization", "Shift reference vertices to the target acquisition water level"),
-        ("Reference guide", "Reject unanchored, implausible or tide-incompatible supplements"),
+        ("Water-level inputs", "Modelled water level, sea-state diagnostics and DEM-derived terrain gradient"),
+        ("Reference normalization", "Shift reference vertices to the target acquisition water level"),
+        ("Reference guide", "Reject unanchored, implausible or water-level-incompatible supplements"),
     ]
     for idx, (title, body) in enumerate(top_nodes):
         box = (x_positions[idx], top_y, x_positions[idx] + node_w, top_y + node_h)
@@ -547,7 +889,7 @@ def render_figure_02(cases: list[dict]) -> Path:
     merge_boxes = [
         (170, 900, 650, 1105, "Temporal completion", "Cloud-gap supplementation, guided bridging and topology safeguards", COLORS["purple"], COLORS["pale_purple"]),
         (730, 900, 1210, 1105, "Final refinement", "Smoothing, clear-observation anchoring and reference-shape guard", COLORS["purple"], COLORS["pale_purple"]),
-        (1290, 900, 1770, 1105, "Common-datum correction", "Per-vertex normal shift using local robust DEM slope", COLORS["amber"], COLORS["pale_amber"]),
+        (1290, 900, 1770, 1105, "Common-datum correction", "Per-vertex normal shift using local DEM-derived terrain gradient", COLORS["amber"], COLORS["pale_amber"]),
         (1850, 900, 2330, 1105, "Traceable outputs × 4", "Separate PNG, JSON diagnostics, shoreline geometry and dashboard for every case", COLORS["green"], COLORS["pale_green"]),
     ]
     for left, top, right, bottom, title, body, color, pale in merge_boxes:
@@ -557,19 +899,6 @@ def render_figure_02(cases: list[dict]) -> Path:
     draw_routed_arrow(draw, [(2090, 340), (2200, 340), (2200, 805), (330, 805), (330, 885)], COLORS["blue"])
     draw_routed_arrow(draw, [(1910, 735), (1910, 840), (470, 840), (470, 885)], COLORS["cyan"])
 
-    evaluation_box = (410, 1215, 1990, 1385)
-    draw.rounded_rectangle(evaluation_box, radius=18, fill=COLORS["white"], outline=COLORS["red"], width=4)
-    draw.text((445, 1238), "Required paper evaluation branch (not yet executed in the current run)", font=font(28, True), fill=COLORS["red"])
-    draw_wrapped(
-        draw,
-        (445, 1288),
-        "Independent surveyed shoreline + cross-shore transects -> bias, MAE, RMSE, coverage, ablation, uncertainty and multi-date change rates.",
-        font(23),
-        COLORS["ink"],
-        1500,
-        5,
-    )
-    draw_arrow(draw, (2090, 1115), (1995, 1285), COLORS["red"])
     canvas.save(output, quality=96)
     return output
 
@@ -577,30 +906,443 @@ def render_figure_02(cases: list[dict]) -> Path:
 def render_figure_03(cases: list[dict]) -> Path:
     output = FIGURE_ROOT / "fig03_representative_outputs.png"
     cases = cases[:4]
-    canvas, draw = paper_canvas(
-        2400,
-        1510,
-        "Four-case processing outputs: cloud evidence to selected shoreline",
-        "Each card contains two scene-specific artifacts from one independent execution: the AWEI_sh-only candidate and the final postprocessed temporal-guided output.",
-    )
-    boxes = [
-        (70, 220, 1160, 815),
-        (1240, 220, 2330, 815),
-        (70, 855, 1160, 1450),
-        (1240, 855, 2330, 1450),
+    # Use a white, rectangular, caption-ready composition: IEEE figures
+    # should remain legible after two-column scaling and avoid dashboard-style
+    # cards, rounded containers, or a large embedded title.
+    canvas = Image.new("RGB", (2400, 1850), COLORS["white"])
+    draw = ImageDraw.Draw(canvas)
+    left = 255
+    right = 2345
+    column_gap = 16
+    column_width = (right - left - 3 * column_gap) // 4
+    draw.text((left, 30), "Representative four-case shoreline processing results", font=font(34, True), fill=COLORS["ink"])
+    draw.text((left, 78), "Target RGB | clear/cloud and land-mask evidence + AWEI_sh | normalized temporal reference | final shoreline", font=font(20), fill=COLORS["muted"])
+    draw.line((left, 116, right, 116), fill=COLORS["ink"], width=2)
+    row_boxes = [
+        (left, 205, right, 535),
+        (left, 570, right, 900),
+        (left, 935, right, 1265),
+        (left, 1300, right, 1630),
     ]
+    row_labels = [
+        ("(a)", "Sentinel-2 RGB", "composite (10 m)"),
+        ("(b)", "Clear/cloud and", "land masks + AWEI_sh candidate"),
+        ("(c)", "Temporal reference", "guide after R→T normalization"),
+        ("(d)", "Final selected shoreline", "red observed; green connected"),
+    ]
+
+    def column_box(index: int, row_box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        x = left + index * (column_width + column_gap)
+        return x, row_box[1], x + column_width, row_box[3]
+
     for idx, case in enumerate(cases):
-        box = boxes[idx]
-        rounded_panel(draw, box)
-        panel_tag(draw, (box[0] + 24, box[1] + 24), _case_code(idx), fill=COLORS["navy"])
-        draw.text((box[0] + 110, box[1] + 38), f"Target acquisition: {case['target_date']}", font=font(25, True), fill=COLORS["ink"])
-        draw.text((box[0] + 25, box[1] + 92), "AWEI_sh-only", font=font(20, True), fill=COLORS["amber"])
-        draw.text((box[0] + 570, box[1] + 92), "Temporal-guided final", font=font(20, True), fill=COLORS["green"])
-        paste_contain(canvas, case["png_root"] / "target_awei_shoreline_map.png", (box[0] + 18, box[1] + 125, box[0] + 535, box[3] - 72), fill="#101b23")
-        paste_contain(canvas, case["png_root"] / "postprocessed_shoreline_map.png", (box[0] + 570, box[1] + 125, box[2] - 18, box[3] - 72), fill="#101b23")
-        draw.text((box[0] + 25, box[3] - 48), f"{case['awei_segments']} fragmented segments | clear {case['target_clear_pct']:.1f}%", font=font(19, True), fill=COLORS["amber"])
-        draw.text((box[0] + 580, box[3] - 48), f"{case['temporal_segments']} connected segment | tide Δ {_case_tide(case, 'tide_delta_abs_m'):.3f} m", font=font(19, True), fill=COLORS["green"])
+        x = left + idx * (column_width + column_gap)
+        draw.text((x, 145), f"Case {_case_code(idx)}", font=font(22, True), fill=COLORS["ink"])
+        draw.text((x + column_width, 146), case["target_date"], font=font(19), fill=COLORS["muted"], anchor="ra")
+        draw.line((x, 180, x + column_width, 180), fill=COLORS["line"], width=2)
+
+    for row_index, (tag, title, subtitle) in enumerate(row_labels):
+        row = row_boxes[row_index]
+        draw.text((48, row[1] + 74), tag, font=font(24, True), fill=COLORS["ink"])
+        draw_wrapped(draw, (48, row[1] + 111), f"{title}\n{subtitle}", font(17, True), COLORS["ink"], 180, 4)
+
+    for idx, case in enumerate(cases):
+        rgb_box = column_box(idx, row_boxes[0])
+        mask_box = column_box(idx, row_boxes[1])
+        guidance_box = column_box(idx, row_boxes[2])
+        final_box = column_box(idx, row_boxes[3])
+        for box in (rgb_box, mask_box, guidance_box, final_box):
+            draw.rectangle(box, outline=COLORS["ink"], width=2)
+        paste_cover(canvas, case["png_root"] / "phase1_aoi_rgb.png", rgb_box)
+        paste_cover_image(canvas, _classification_overlay_from_rasters(case, idx), mask_box)
+        paste_cover_image(canvas, _temporal_guidance_panel(case, idx), guidance_box)
+        paste_cover_image(canvas, _final_provenance_panel(case, idx), final_box)
+
+    draw.line((left, 1665, right, 1665), fill=COLORS["ink"], width=2)
+    draw.text((left, 1683), "Legend", font=font(22, True), fill=COLORS["ink"])
+    legend_items = [
+        ("#1952b2", "water"),
+        ("#aeaeae", "cloud / excluded"),
+        ("#000000", "land / nodata"),
+        (COLORS["red"], "AWEI_sh candidate"),
+        (COLORS["amber"], "candidate comparator in (c)"),
+        (COLORS["green"], "normalized temporal guide"),
+        (COLORS["red"], "observed final shoreline"),
+        (COLORS["green"], "connected/reconstructed final"),
+    ]
+    for idx, (color, label) in enumerate(legend_items):
+        row = idx // 4
+        slot = idx % 4
+        x = left + 145 + slot * 530
+        y = 1686 + row * 42
+        draw.line((x, y + 12, x + 48, y + 12), fill=color, width=7)
+        draw.text((x + 60, y), label, font=font(17, True), fill=COLORS["ink"])
+    draw_wrapped(
+        draw,
+        (left, 1775),
+        "Rows follow the implemented processing order: RGB input; categorical clear/cloud and land-mask evidence with the AWEI_sh candidate; normalized temporal-reference guidance; and final selected shoreline. The upper-west small-harbour contour identified by cross-case comparison is suppressed for cases B–D in this publication overlay only; the archived case rasters and GeoJSON outputs remain unchanged. In (d), red denotes observed target-supported segments and green denotes connected/reconstructed segments. The red/green source assignment is an explicit offline inference from final geometry proximity and the clear mask, not an archived per-vertex pipeline label. These are pipeline artifacts, not independent ground-truth shorelines.",
+        font(16),
+        COLORS["muted"],
+        right - left,
+        5,
+    )
     canvas.save(output, quality=96)
+    return output
+
+
+def render_figure_02_portrait(cases: list[dict]) -> Path:
+    """Render Fig. 2 as an A4-portrait workflow diagram.
+
+    The figure is deliberately rendered as a deterministic diagram rather
+    than edited generatively: the workflow labels and mathematical notation
+    must remain exact and legible after placement in the manuscript.
+    """
+    output = FIGURE_ROOT / "fig02_processing_workflow.png"
+    width, height = 2480, 3508  # A4 portrait at 300 dpi
+    canvas = Image.new("RGB", (width, height), COLORS["white"])
+    draw = ImageDraw.Draw(canvas)
+
+    def dashed_panel(box, fill, outline, dash=18, gap=12, width_px=4, radius=28):
+        left, top, right, bottom = box
+        draw.rounded_rectangle(box, radius=radius, fill=fill)
+        # Dashed rounded panels are approximated with straight dashed edges;
+        # the node geometry remains crisp at publication resolution.
+        draw.line((left + radius, top, right - radius, top), fill=outline, width=width_px)
+        draw.line((left + radius, bottom, right - radius, bottom), fill=outline, width=width_px)
+        draw.line((left, top + radius, left, bottom - radius), fill=outline, width=width_px)
+        draw.line((right, top + radius, right, bottom - radius), fill=outline, width=width_px)
+        for start, end in ((left + radius, right - radius),):
+            x = start
+            while x < end:
+                x2 = min(x + dash, end)
+                draw.line((x, top, x2, top), fill=outline, width=width_px)
+                draw.line((x, bottom, x2, bottom), fill=outline, width=width_px)
+                x += dash + gap
+        y = top + radius
+        while y < bottom - radius:
+            y2 = min(y + dash, bottom - radius)
+            draw.line((left, y, left, y2), fill=outline, width=width_px)
+            draw.line((right, y, right, y2), fill=outline, width=width_px)
+            y += dash + gap
+
+    def rich_token_width(token, face, sub_face):
+        marker = "AWEI_sh"
+        if marker not in token:
+            return draw.textlength(token, font=face)
+        before, after = token.split(marker, 1)
+        return (
+            draw.textlength(before, font=face)
+            + draw.textlength("AWEI", font=face)
+            + draw.textlength("sh", font=sub_face)
+            + 4
+            + draw.textlength(after, font=face)
+        )
+
+    def draw_rich_token(x, y, token, face, sub_face, fill):
+        marker = "AWEI_sh"
+        if marker not in token:
+            draw.text((x, y), token, font=face, fill=fill)
+            return draw.textlength(token, font=face)
+        before, after = token.split(marker, 1)
+        draw.text((x, y), before, font=face, fill=fill)
+        x += draw.textlength(before, font=face)
+        draw.text((x, y), "AWEI", font=face, fill=fill)
+        x += draw.textlength("AWEI", font=face) + 2
+        draw.text((x, y + int(face.size * 0.34)), "sh", font=sub_face, fill=fill)
+        x += draw.textlength("sh", font=sub_face) + 2
+        draw.text((x, y), after, font=face, fill=fill)
+        return x + draw.textlength(after, font=face) - (x - draw.textlength(after, font=face))
+
+    def draw_rich_wrapped(xy, text, face, fill, max_width, spacing=8, bold_sub=False):
+        x, y = xy
+        sub_face = font(max(16, int(face.size * 0.64)), bold_sub)
+        line_height = draw.textbbox((0, 0), "Ag", font=face)[3]
+        for paragraph in str(text).splitlines() or [""]:
+            words = paragraph.split()
+            lines = []
+            current = []
+            for word in words:
+                trial = " ".join(current + [word])
+                if current and rich_token_width(trial, face, sub_face) > max_width:
+                    lines.append(" ".join(current))
+                    current = [word]
+                else:
+                    current.append(word)
+            if current or not lines:
+                lines.append(" ".join(current))
+            for line in lines:
+                cursor = x
+                for index, word in enumerate(line.split()):
+                    if index:
+                        draw.text((cursor, y), " ", font=face, fill=fill)
+                        cursor += draw.textlength(" ", font=face)
+                    cursor += draw_rich_token(cursor, y, word, face, sub_face, fill)
+                y += line_height + spacing
+        return y
+
+    def portrait_node(box, title, body, outline, fill):
+        left, top, right, bottom = box
+        draw.rounded_rectangle(box, radius=20, fill=fill, outline=outline, width=5)
+        draw_rich_wrapped((left + 34, top + 22), title, font(38, True), outline, right - left - 68, 4, bold_sub=True)
+        draw_rich_wrapped((left + 34, top + 78), body, font(29), COLORS["ink"], right - left - 68, 8)
+
+    def down_arrow(x, y1, y2, fill):
+        draw_arrow(draw, (x, y1), (x, y2), fill=fill, width=9)
+
+    draw.text((135, 70), "Cloud-robust, tide-normalized shoreline workflow", font=font(78, True), fill=COLORS["navy"])
+    draw.text(
+        (140, 170),
+        "Target and reference branches are processed separately before constrained temporal completion and common-datum correction.",
+        font=font(31),
+        fill=COLORS["muted"],
+    )
+    draw.line((135, 225, width - 135, 225), fill=COLORS["line"], width=4)
+
+    left, right = 115, width - 115
+    node_left, node_right = 270, width - 270
+    node_height = 145
+    node_center = width // 2
+
+    groups = [
+        (260, 1260, "1. Independent execution (per target date)", COLORS["blue"], COLORS["pale_blue"]),
+        (1320, 2320, "2. Reference extraction (shared across dates)", COLORS["cyan"], COLORS["pale_green"]),
+        (2380, 3290, "3. Outputs and evaluation", COLORS["purple"], COLORS["pale_purple"]),
+    ]
+    for top, bottom, label, outline, fill in groups:
+        dashed_panel((left, top, right, bottom), fill, outline)
+        draw.text((150, top + 28), label, font=font(38, True), fill=outline)
+
+    target_nodes = [
+        ("Target Sentinel-2 × 4", "B02, B03, B04, B08, B11, B12 and SCL loaded separately for each target date"),
+        ("Preprocessing", "AOI crop, common grid, reflectance handling, SCL/cloud and nodata masks"),
+        ("Spectral evidence", "AWEI_sh is the primary water-index core; NDWI/MNDWI remain comparison baselines"),
+        ("AWEI_sh water score", "Shadow-resistant AWEI_sh with B02/B03/B08/B11/B12 and terrain penalty"),
+        ("Observed waterline", "Topology-constrained AWEI_sh = 0 contour via score threshold and geometric refinement"),
+    ]
+    reference_nodes = [
+        ("Reference Sentinel-2", "A clearer acquisition supplies morphology only where target evidence is missing"),
+        ("Reference extraction", "Same preprocessing, AWEI-derived water-score field and shoreline extraction"),
+        ("Water-level inputs", "Tide source hierarchy, sea-state diagnostics and DEM-supported slope"),
+        ("Tide normalization", "Shift reference vertices to the target acquisition water level"),
+        ("Reference guide", "Reject unanchored, implausible or tide-incompatible supplements"),
+    ]
+    output_nodes = [
+        ("Temporal completion", "Cloud-gap filling, guided bridging and topology safeguards"),
+        ("Final refinement", "Smoothing, clear-observation anchoring and reference-shape guard"),
+        ("Common-datum correction", "Per-vertex normal shift using local robust DEM slope"),
+        ("Traceable outputs × 4", "Separate PNG, JSON diagnostics, shoreline geometry and dashboard for every case"),
+    ]
+
+    def stack_nodes(nodes, start_y, outline, fill, gap):
+        for idx, (title, body) in enumerate(nodes):
+            y = start_y + idx * (node_height + gap)
+            portrait_node((node_left, y, node_right, y + node_height), title, body, outline, fill)
+            if idx:
+                down_arrow(node_center, y - gap + 12, y - 12, outline)
+
+    stack_nodes(target_nodes, 340, COLORS["blue"], COLORS["white"], 32)
+    stack_nodes(reference_nodes, 1400, COLORS["cyan"], COLORS["white"], 32)
+    stack_nodes(output_nodes, 2470, COLORS["purple"], COLORS["white"], 38)
+
+    # The two completed branches feed temporal completion from the sides.
+    draw_routed_arrow(
+        draw,
+        [(node_right, 340 + 4 * (node_height + 32) + node_height // 2), (right - 45, 1090), (right - 45, 2380), (node_right, 2470)],
+        COLORS["blue"],
+        width=9,
+    )
+    draw_routed_arrow(
+        draw,
+        [(node_right, 1400 + 4 * (node_height + 32) + node_height // 2), (right - 85, 2240), (right - 85, 2380), (node_right, 2470)],
+        COLORS["cyan"],
+        width=9,
+    )
+
+    canvas.save(output, quality=96)
+    return output
+
+
+def render_figure_02_corrected(cases: list[dict] | None = None) -> Path:
+    """Render the horizontal Figure 2 workflow with typeset subscripts.
+
+    This is the layout used in the current manuscript asset.  The workflow
+    text is deliberately kept as a deterministic diagram, while ``AWEI_sh``
+    is drawn as ``AWEI`` with ``sh`` as a subscript wherever it appears.
+    """
+    del cases
+    output = FIGURE_ROOT / "fig02_processing_workflow.png"
+    base_width, base_height = 1536, 733
+    scale = 2400 / base_width
+    width, height = round(base_width * scale), round(base_height * scale)
+    canvas = Image.new("RGB", (width, height), COLORS["white"])
+    raw_draw = ImageDraw.Draw(canvas)
+    base_font = globals()["font"]
+
+    def font(size, bold=False):
+        return base_font(max(1, round(size * scale)), bold)
+
+    class ScaledDraw:
+        def __init__(self, target, factor):
+            self.target = target
+            self.factor = factor
+
+        def _xy(self, value):
+            return tuple(round(float(item) * self.factor) for item in value)
+
+        def text(self, xy, *args, **kwargs):
+            if "stroke_width" in kwargs:
+                kwargs["stroke_width"] = round(kwargs["stroke_width"] * self.factor)
+            return self.target.text(self._xy(xy), *args, **kwargs)
+
+        def textlength(self, value, *args, **kwargs):
+            return self.target.textlength(value, *args, **kwargs) / self.factor
+
+        def line(self, xy, *args, **kwargs):
+            if "width" in kwargs:
+                kwargs["width"] = max(1, round(kwargs["width"] * self.factor))
+            return self.target.line(self._xy(xy), *args, **kwargs)
+
+        def polygon(self, xy, *args, **kwargs):
+            return self.target.polygon([self._xy(point) for point in xy], *args, **kwargs)
+
+        def rounded_rectangle(self, xy, *args, **kwargs):
+            if "radius" in kwargs:
+                kwargs["radius"] = round(kwargs["radius"] * self.factor)
+            if "width" in kwargs:
+                kwargs["width"] = max(1, round(kwargs["width"] * self.factor))
+            return self.target.rounded_rectangle(self._xy(xy), *args, **kwargs)
+
+    draw = ScaledDraw(raw_draw, scale)
+
+    navy = "#10244b"
+    ink = "#122546"
+    blue = "#125a9b"
+    green = "#177c5d"
+    purple = "#5266b4"
+    pale_blue = "#f1f7fd"
+    pale_green = "#f1faf5"
+    pale_purple = "#f3f4fc"
+    line_blue = "#a9c8e5"
+    line_green = "#8bc5a8"
+    line_purple = "#a8b8e5"
+
+    def text_width(value, face):
+        return draw.textlength(value, font=face)
+
+    def rich_width(value, face, sub_face):
+        if "AWEI_sh" not in value:
+            return text_width(value, face)
+        before, after = value.split("AWEI_sh", 1)
+        return text_width(before, face) + text_width("AWEI", face) + text_width("sh", sub_face) + 3 + text_width(after, face)
+
+    def rich_text(x, y, value, size, *, bold=False, fill=ink):
+        face = font(size, bold)
+        sub_face = font(max(10, int(size * 0.70)), bold)
+        cursor = float(x)
+        value = str(value)
+        if "AWEI_sh" not in value:
+            draw.text((cursor, y), value, font=face, fill=fill)
+            return cursor + text_width(value, face)
+        before, after = value.split("AWEI_sh", 1)
+        draw.text((cursor, y), before, font=face, fill=fill)
+        cursor += text_width(before, face)
+        draw.text((cursor, y), "AWEI", font=face, fill=fill)
+        cursor += text_width("AWEI", face) + 2
+        draw.text((cursor, y + int(size * 0.24)), "sh", font=sub_face, fill=fill)
+        cursor += text_width("sh", sub_face) + 3
+        draw.text((cursor, y), after, font=face, fill=fill)
+        cursor += text_width(after, face)
+        return cursor
+
+    def dashed_panel(box, fill, outline, dash=12, gap=8, radius=12):
+        left, top, right, bottom = box
+        draw.rounded_rectangle(box, radius=radius, fill=fill)
+        def dashed_line(x1, y1, x2, y2):
+            length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+            steps = max(1, int(length // (dash + gap)))
+            for index in range(steps + 1):
+                t1 = min(1.0, index * (dash + gap) / max(length, 1.0))
+                t2 = min(1.0, (index * (dash + gap) + dash) / max(length, 1.0))
+                draw.line((x1 + (x2 - x1) * t1, y1 + (y2 - y1) * t1,
+                           x1 + (x2 - x1) * t2, y1 + (y2 - y1) * t2), fill=outline, width=1)
+        dashed_line(left + radius, top, right - radius, top)
+        dashed_line(left + radius, bottom, right - radius, bottom)
+        dashed_line(left, top + radius, left, bottom - radius)
+        dashed_line(right, top + radius, right, bottom - radius)
+
+    def arrow(start, end, fill):
+        draw.line((start[0], start[1], end[0], end[1]), fill=fill, width=4)
+        x1, y1 = start
+        x2, y2 = end
+        angle = math.atan2(y2 - y1, x2 - x1)
+        head = 13
+        wing = 6
+        p1 = (x2 - head * math.cos(angle) + wing * math.sin(angle), y2 - head * math.sin(angle) - wing * math.cos(angle))
+        p2 = (x2 - head * math.cos(angle) - wing * math.sin(angle), y2 - head * math.sin(angle) + wing * math.cos(angle))
+        draw.polygon([(x2, y2), p1, p2], fill=fill)
+
+    def routed_arrow(points, fill):
+        for first, second in zip(points, points[1:]):
+            draw.line((first[0], first[1], second[0], second[1]), fill=fill, width=4)
+        arrow(points[-2], points[-1], fill)
+
+    def node(box, title, body_lines, outline, fill):
+        left, top, right, bottom = box
+        draw.rounded_rectangle(box, radius=5, fill=fill, outline=outline, width=1)
+        rich_text(left + 20, top + 11, title, 19, bold=True, fill=ink)
+        y = top + 43
+        for line in body_lines:
+            rich_text(left + 20, y, line, 15, fill=ink)
+            y += 20
+
+    draw.text((47, 18), "Cloud-robust, tide-normalized shoreline workflow", font=font(43, True), fill=navy)
+    draw.line((21, 75, 1425, 75), fill=line_blue, width=2)
+
+    dashed_panel((28, 87, 1508, 291), pale_blue, line_blue)
+    dashed_panel((28, 309, 1508, 491), pale_green, line_green)
+    dashed_panel((28, 548, 1508, 732), pale_purple, line_purple)
+    draw.text((49, 97), "1.  Independent execution (per target date)", font=font(21, True), fill=blue)
+    draw.text((49, 319), "2.  Reference extraction (shared across dates)", font=font(21, True), fill=green)
+    draw.text((49, 558), "3.  Outputs and evaluation", font=font(21, True), fill=purple)
+
+    top_nodes = [
+        ((49, 134, 298, 271), "Target Sentinel-2 × 4", ["B02, B03, B04, B08, B11, B12", "and SCL loaded separately", "for each target date"]),
+        ((340, 134, 600, 271), "Preprocessing", ["AOI crop, common grid,", "reflectance handling,", "SCL/cloud and nodata masks"]),
+        ((643, 134, 898, 271), "Spectral evidence", ["AWEI_sh as primary", "water-index core;", "NDWI/MNDWI remain", "comparison baselines"]),
+        ((939, 134, 1193, 271), "AWEI_sh water score", ["Shadow-resistant AWEI_sh", "with B02/B03/B08/B11/B12", "and terrain penalty"]),
+        ((1240, 134, 1488, 271), "Observed waterline", ["Topology-constrained", "AWEI_sh = 0 contour via", "score threshold and", "geometric refinement"]),
+    ]
+    for box, title, body in top_nodes:
+        node(box, title, body, blue, "#f7fbff")
+    for left, right in zip(top_nodes, top_nodes[1:]):
+        arrow((left[0][2], 202), (right[0][0], 202), blue)
+
+    middle_nodes = [
+        ((50, 350, 303, 472), "Reference Sentinel-2", ["A clearer acquisition supplies", "morphology only where", "target evidence is missing"]),
+        ((344, 350, 603, 472), "Reference extraction", ["Same preprocessing,", "AWEI-derived water-score field", "and shoreline extraction"]),
+        ((644, 350, 899, 472), "Water-level inputs", ["Tide source hierarchy,", "sea-state diagnostics and", "DEM-supported slope"]),
+        ((939, 350, 1193, 472), "Tide normalization", ["Shift reference vertices to", "the target acquisition water level"]),
+        ((1232, 350, 1488, 472), "Reference guide", ["Reject unanchored,", "implausible or tide-", "incompatible supplements"]),
+    ]
+    for box, title, body in middle_nodes:
+        node(box, title, body, green, "#f8fcf9")
+    for left, right in zip(middle_nodes, middle_nodes[1:]):
+        arrow((left[0][2], 411), (right[0][0], 411), green)
+
+    bottom_nodes = [
+        ((54, 593, 373, 713), "Temporal completion", ["Cloud-gap filling,", "guided bridging and", "topology safeguards"]),
+        ((421, 593, 742, 713), "Final refinement", ["Smoothing, clear-observation", "anchoring and", "reference-shape guard"]),
+        ((792, 593, 1116, 713), "Common-datum correction", ["Per-vertex normal shift using", "local robust DEM slope"]),
+        ((1164, 593, 1486, 713), "Traceable outputs × 4", ["Separate PNG, JSON diagnostics,", "shoreline geometry and dashboard", "for every case"]),
+    ]
+    for box, title, body in bottom_nodes:
+        node(box, title, body, purple, "#fafaff")
+    for left, right in zip(bottom_nodes, bottom_nodes[1:]):
+        arrow((left[0][2], 653), (right[0][0], 653), purple)
+    routed_arrow([(1358, 472), (1358, 514), (192, 514), (192, 548)], green)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output, format="PNG", optimize=True, dpi=(300, 300))
     return output
 
 
@@ -634,7 +1376,7 @@ def render_figure_04(cases: list[dict]) -> Path:
     canvas, draw = paper_canvas(
         2400,
         1510,
-        "Four-case method and tidal-normalization diagnostics",
+        "Four-case method and modelled water-level diagnostics",
         "Grouped panels expose the independent execution of the same pipeline under four target scenes; displacement values quantify correction magnitude, not positional accuracy.",
     )
     labels = [_case_date_label(case) for case in cases]
@@ -658,7 +1400,7 @@ def render_figure_04(cases: list[dict]) -> Path:
         draw,
         (1355, 252, 2300, 820),
         labels,
-        [("Target tide", [_case_tide(case, "target_tide_level_m") for case in cases]), ("Reference tide", [_case_tide(case, "reference_tide_level_m") for case in cases])],
+        [("Target level", [_case_tide(case, "target_tide_level_m") for case in cases]), ("Reference level", [_case_tide(case, "reference_tide_level_m") for case in cases])],
         [COLORS["blue"], COLORS["cyan"]],
         "Water level supplied to each execution",
         "Meters",
@@ -695,7 +1437,7 @@ def render_figure_07(cases: list[dict]) -> Path:
         2400,
         1780,
         "Four independent AWEI_sh executions: final shoreline outputs",
-        "Archived target dates processed separately with the same reference date, AWEI_sh core, temporal guide, and tidal-normalization settings.",
+        "Archived target dates processed separately with the same reference date, AWEI_sh core, temporal guide, and modelled water-level settings.",
     )
 
     map_boxes = [
@@ -762,7 +1504,7 @@ def render_figure_05(cases: list[dict]) -> Path:
     canvas, draw = paper_canvas(
         2400,
         1700,
-        "Tidal sensitivity with four-case execution audit",
+        "Modelled water-level sensitivity with four-case execution audit",
         "The analytical relationship explains the observed correction range; colored markers and case cards are measured pipeline diagnostics, not validation results.",
     )
     left_box = (70, 220, 1470, 1100)
@@ -814,10 +1556,10 @@ def render_figure_05(cases: list[dict]) -> Path:
         draw.text((legend_x + 70, y), f"{slope_pct}% slope", font=font(20, True), fill=COLORS["ink"], anchor="lm")
     marker_y = 640
     draw.text((legend_x, marker_y), "A–D = observed reference normalization", font=font(18, True), fill=COLORS["navy"])
-    draw.text((legend_x, marker_y + 30), "x: |target − reference tide|", font=font(17), fill=COLORS["muted"])
+    draw.text((legend_x, marker_y + 30), "x: |target − reference water level|", font=font(17), fill=COLORS["muted"])
 
     panel_tag(draw, (1545, 245), "B")
-    draw.text((1635, 252), "Four-case tide audit", font=font(30, True), fill=COLORS["ink"])
+    draw.text((1635, 252), "Four-case water-level audit", font=font(30, True), fill=COLORS["ink"])
     draw.text((1640, 310), "Target and shared-reference water levels", font=font(19), fill=COLORS["muted"])
     axis_left, axis_right = 1695, 2260
     axis_top = 405
@@ -850,7 +1592,7 @@ def render_figure_05(cases: list[dict]) -> Path:
     draw_wrapped(
         draw,
         (1558, 1000),
-        "The four target–reference differences are small (0.018–0.149 m), yet the inverse-slope relationship still produces measurable correction diagnostics.",
+        "The four target–reference water-level differences are small (0.018–0.149 m), yet the inverse-gradient relationship still produces measurable correction diagnostics.",
         font(20),
         COLORS["ink"],
         720,
@@ -867,10 +1609,10 @@ def render_figure_05(cases: list[dict]) -> Path:
         draw.rounded_rectangle((left, 1235, right, 1530), radius=14, fill=COLORS["white"], outline=card_colors[idx], width=3)
         draw.text((left + 22, 1255), f"Case {_case_code(idx)}  |  {case['target_date']}", font=font(22, True), fill=card_colors[idx])
         rows = [
-            ("|target−reference tide|", f"{_case_tide(case, 'tide_delta_abs_m'):.3f} m"),
+            ("|target−reference level|", f"{_case_tide(case, 'tide_delta_abs_m'):.3f} m"),
             ("Reference normalization", f"{_case_tide(case, 'reference_mean_abs_shift_m'):.2f} m mean"),
             ("Final correction", f"{_case_tide(case, 'mean_abs_shift_m'):.1f} / {_case_tide(case, 'max_abs_shift_m'):.1f} m"),
-            ("Mean local slope", f"{_case_tide(case, 'mean_local_slope_percent'):.1f}%"),
+            ("Slope assumption", "DEM gradient + 1% floor"),
         ]
         y = 1305
         for label, value in rows:
@@ -962,7 +1704,7 @@ def write_tables(run: dict, cases: list[dict] | None = None) -> list[Path]:
             [
                 ["Sentinel-2 L2A target", f"Target waterline ({run['target_date']})", "B02/B03/B04/B08 at 10 m; B11/B12 and SCL at 20 m resampled to the target grid; UTM 48N", f"Available: {run['target_scene']}"],
                 ["Sentinel-2 L2A reference", f"Temporal morphology guide ({run['reference_date']})", "Same spectral workflow; selected for clearer coverage", f"Available: {run['reference_scene']}"],
-                ["Copernicus DEM GLO-30", "Topographic false-positive penalty and local beach-slope support", "Approx. 30 m native DEM, cached and aligned to the Sentinel-2 target grid", "Available"],
+                ["Copernicus DEM GLO-30", "Topographic false-positive penalty and DEM-derived terrain-gradient support", "Approx. 30 m native DEM, cached and aligned to the Sentinel-2 target grid", "Available"],
                 ["Open-Meteo Marine", "Water-level and sea-state diagnostics", "sea_level_height_msl plus wave and current variables", "Available; source quality recorded as medium"],
                 ["Local tide gauge", "Datum-consistent water-level validation", "Co-temporal observations with documented vertical datum", "Missing; highest-priority addition"],
                 ["Surveyed shoreline / UAV / RTK-GNSS", "Independent geometric validation", "Co-temporal MSL or clearly defined shoreline proxy", "Missing"],
@@ -987,9 +1729,9 @@ def write_tables(run: dict, cases: list[dict] | None = None) -> list[Path]:
                 ["Shoreline contour", "AWEI-equivalent score level", "0.5 (AWEI_sh = 0 before terrain penalty)", "src/config/config.py"],
                 ["Sub-pixel contour", "Upsampling factor", "3", "src/config/config.py"],
                 ["Terrain penalty", "Weight / slope / elevation / cap", f"{slope_config.get('weight', 0.5)} / {slope_config.get('slope_threshold_deg', 18)} deg / {slope_config.get('elevation_threshold_m', 8)} m / {slope_config.get('max_penalty', 4)}", "Run metadata"],
-                ["Tidal correction", "Target datum", f"{float(run['datum'].get('target_datum_m') or 0):.2f} m", "Run metadata"],
-                ["Tidal correction", "Minimum slope / maximum shift", f"{float(run['datum'].get('robust_slope_percentile') and 1.0):.1f}% / 250 m", "CLI defaults and run log"],
-                ["Robust local slope", "Window / percentile", f"{float(run['datum'].get('robust_slope_window_px') or 2):.0f} px / {float(run['datum'].get('robust_slope_percentile') or 50):.0f}th", "Run metadata"],
+                ["Modelled water-level correction", "Target common datum", f"{float(run['datum'].get('target_datum_m') or 0):.2f} m", "Run metadata"],
+                ["Modelled water-level correction", "Minimum terrain-gradient / maximum shift", f"{float(run['datum'].get('robust_slope_percentile') and 1.0):.1f}% / 250 m", "CLI defaults and run log"],
+                ["DEM-derived terrain gradient", "Window / percentile", f"{float(run['datum'].get('robust_slope_window_px') or 2):.0f} px / {float(run['datum'].get('robust_slope_percentile') or 50):.0f}th", "Run metadata"],
                 ["Shift profile", "Gaussian smoothing", f"sigma = {float(run['datum'].get('shift_smoothing_sigma_vertices') or 3):.1f} vertices", "Run metadata"],
                 ["Geometry refinement", "Simplification / smoothing / max join gap", f"{refine.get('simplify_tolerance_px', 1.0)} px / {refine.get('smoothing_sigma', 1.0)} / {refine.get('max_join_gap_m', 180.0)} m", "Run metadata"],
             ],
@@ -1030,7 +1772,7 @@ def write_tables(run: dict, cases: list[dict] | None = None) -> list[Path]:
                 ["MNDWI-Otsu", "MNDWI threshold + binary contour", "Clear-pixel mask only", "None", "Implemented as baseline; not reported by current CLI run", "Same standardized transects and ground truth"],
                 ["AWEI-Otsu", "AWEI_nsh threshold + binary contour", "Clear-pixel mask only", "None", "Implemented as baseline; not reported by current CLI run", "Same standardized transects and ground truth"],
                 ["AWEI_sh only", "AWEI_sh threshold + bounded score + sub-pixel contour", "Masked topology fill; no temporal completion", "Final datum correction", "Executed in current run" if run["awei_active"] else "Implemented; AWEI rerun pending", "Ablation against the full pipeline"],
-                ["Proposed full pipeline", "AWEI_sh + topology + temporal guide + refinement", "Tide-normalized temporal supplementation", "Reference-to-target and final common datum", "Executed in current run" if run["awei_active"] else "Implemented; AWEI rerun pending", "Primary result with confidence intervals"],
+                ["Proposed full pipeline", "AWEI_sh + topology + temporal guide + refinement", "Modelled water-level-normalized temporal supplementation", "Reference-to-target and final common datum", "Executed in current run" if run["awei_active"] else "Implemented; AWEI rerun pending", "Primary result with confidence intervals"],
                 ["CoastSat", "Supervised/thresholded multispectral shoreline toolkit", "Scene filtering and classification workflow", "Transect-based tide correction", "External literature comparator; not run", "Run on identical scenes or state as contextual literature only"],
             ],
         )
@@ -1068,15 +1810,15 @@ def write_tables(run: dict, cases: list[dict] | None = None) -> list[Path]:
                     "Cloud / clear",
                     "AWEI-only segments",
                     "Selected segments",
-                    "Target / reference tide (m)",
-                    "|Delta tide| (m)",
+                    "Target / reference modeled water level (m)",
+                    "|Delta modeled water level| (m)",
                     "Final mean / max shift (m)",
                     "Boundary-guard snaps",
                     "Clipped vertices",
                 ],
                 case_rows,
             )
-            + "\nInterpretation: the temporal-guided selector produced one connected output in all four archived cases, while AWEI-only fragmentation varied. The final correction magnitude remains dependent on modeled water level and local DEM slope.\n",
+            + "\nInterpretation: the temporal-guided selector produced one connected output in all four archived cases, while AWEI-only fragmentation varied. The final correction magnitude remains dependent on modelled water level and DEM-derived local terrain gradient.\n",
             encoding="utf-8",
         )
         table_paths.append(table_5)
@@ -1195,7 +1937,7 @@ def main() -> int:
     validate_case_independence(cases)
     figures = [
         render_figure_01(run, cases),
-        render_figure_02(cases),
+        render_figure_02_corrected(cases),
         render_figure_03(cases),
         render_figure_04(cases),
         render_figure_05(cases),
