@@ -1098,7 +1098,7 @@ def run_pipeline(args, logger):
         phase_images.append(
             {
                 "number": 4,
-                "title": "Cap nhat hieu chinh thuy trieu",
+                "title": "Final tide-datum correction",
                 "description": "",
                 "path": tidal_overlay_path,
             }

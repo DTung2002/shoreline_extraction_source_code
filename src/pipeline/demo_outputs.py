@@ -47,16 +47,16 @@ def write_phase_dashboard(
         if not summary:
             return []
         return [
-            ("Muc nuoc muc tieu", _format_metric_value(summary.get("target_tide_level_m"), " m")),
-            ("Muc nuoc tham chieu", _format_metric_value(summary.get("reference_tide_level_m"), " m")),
-            ("Chenh lech muc nuoc", _format_metric_value(summary.get("tide_delta_abs_m"), " m")),
-            ("Dich chuan datum", _format_metric_value(summary.get("datum_tide_delta_m"), " m")),
-            ("Dich chuyen TB", _format_metric_value(summary.get("mean_abs_shift_m"), " m")),
-            ("Dich chuyen lon nhat", _format_metric_value(summary.get("max_abs_shift_m"), " m")),
-            ("Do doc TB", _format_metric_value(summary.get("mean_local_slope_percent"), "%")),
-            ("Diem da dich chuyen", _format_metric_value(summary.get("points_shifted"), precision=0)),
-            ("Diem bi bo qua", _format_metric_value(summary.get("points_skipped"), precision=0)),
-            ("Diem cham nguong", _format_metric_value(summary.get("points_clipped_to_max_shift"), precision=0)),
+            ("Target water level", _format_metric_value(summary.get("target_tide_level_m"), " m")),
+            ("Reference water level", _format_metric_value(summary.get("reference_tide_level_m"), " m")),
+            ("Water-level difference", _format_metric_value(summary.get("tide_delta_abs_m"), " m")),
+            ("Datum shift", _format_metric_value(summary.get("datum_tide_delta_m"), " m")),
+            ("Mean shoreline shift", _format_metric_value(summary.get("mean_abs_shift_m"), " m")),
+            ("Maximum shoreline shift", _format_metric_value(summary.get("max_abs_shift_m"), " m")),
+            ("Mean local slope", _format_metric_value(summary.get("mean_local_slope_percent"), "%")),
+            ("Points shifted", _format_metric_value(summary.get("points_shifted"), precision=0)),
+            ("Points skipped", _format_metric_value(summary.get("points_skipped"), precision=0)),
+            ("Points capped at maximum shift", _format_metric_value(summary.get("points_clipped_to_max_shift"), precision=0)),
         ]
 
     def _render_metric_grid(metrics, class_name="metrics"):
@@ -102,8 +102,8 @@ def write_phase_dashboard(
         return f"""
     <section class="tidal" aria-label="Tidal calculation summary">
       <div class="tidal__header">
-        <span class="hero__eyebrow">Thong so cap nhat</span>
-        <h2>Cap nhat tinh toan thuy trieu</h2>
+        <span class="hero__eyebrow">Tidal correction summary</span>
+        <h2>Tidal correction details</h2>
         <p>{html.escape(source_text) if source_text else "Tide metadata unavailable."}</p>
       </div>
       {warning_html}
@@ -143,7 +143,7 @@ def write_phase_dashboard(
         )
 
     document = f"""<!doctype html>
-<html lang="vi">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
