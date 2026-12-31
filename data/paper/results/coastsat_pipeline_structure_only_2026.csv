@@ -1,0 +1,9 @@
+case_id,scene_id,method,metric_scope,segment_count,reference_segment_count,delta_K,total_length_m,longest_segment_m,continuity_pct
+A,S2B_48PZC_20260317_0_L2A,CoastSat,temporal_reference_structure_only,1,4,-3,286433.65042280726,286433.65042280726,100.0
+A,S2B_48PZC_20260317_0_L2A,Proposed pipeline,temporal_reference_structure_only,1,4,-3,79520.23167884185,79520.23167884185,100.0
+B,S2C_48PZC_20260322_0_L2A,CoastSat,temporal_reference_structure_only,1,4,-3,287696.9695936164,287696.9695936164,100.0
+B,S2C_48PZC_20260322_0_L2A,Proposed pipeline,temporal_reference_structure_only,1,4,-3,87748.68906816984,87748.68906816984,99.99999999999999
+C,S2B_48PZC_20260416_0_L2A,CoastSat,temporal_reference_structure_only,1,4,-3,334140.1640168196,334140.1640168196,100.0
+C,S2B_48PZC_20260416_0_L2A,Proposed pipeline,temporal_reference_structure_only,1,4,-3,81297.28933216585,81297.28933216585,100.0
+D,S2B_48PZC_20260506_0_L2A,CoastSat,temporal_reference_structure_only,1,4,-3,269112.5484400198,269112.5484400198,100.0
+D,S2B_48PZC_20260506_0_L2A,Proposed pipeline,temporal_reference_structure_only,1,4,-3,90627.74052737126,90627.74052737126,100.0

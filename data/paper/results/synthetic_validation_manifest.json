@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0",
+  "status": "synthetic_validation_complete",
+  "scope": "algorithmic_geometry_validation_not_field_accuracy",
+  "truth_source": "analytic_ground_truth",
+  "scene": {
+    "shape": [
+      240,
+      640
+    ],
+    "pixel_size_m": 10.0,
+    "reference_tide_m": 0.4,
+    "target_tide_m": 0.0,
+    "truth_source": "analytic_ground_truth",
+    "mask_count": 9,
+    "mask_types": [
+      "block",
+      "coastal_band",
+      "scattered"
+    ]
+  },
+  "cloud_mask_families": [
+    "block",
+    "coastal_band",
+    "scattered"
+  ],
+  "ablations": [
+    "awei_sh_only",
+    "reference_no_tide",
+    "full_reference_tide_normalized"
+  ],
+  "metrics": [
+    "Bias_m",
+    "MAE_m",
+    "RMSE_m",
+    "P95_m",
+    "Cross_Shore_Offset_Mean_m",
+    "Within_10m_pct",
+    "Within_20m_pct",
+    "Within_30m_pct",
+    "delta_K",
+    "continuity_pct"
+  ],
+  "sensitivity": {
+    "slope_percent": [
+      0.5,
+      1.0,
+      2.0,
+      5.0
+    ],
+    "delta_z_m": [
+      -0.4,
+      -0.2,
+      0.0,
+      0.2,
+      0.4
+    ],
+    "dem_note": "synthetic GLO-30-like perturbation; not empirical GLO-30 accuracy"
+  },
+  "outputs": [
+    "synthetic_validation_rows.csv",
+    "synthetic_validation_summary.csv",
+    "synthetic_ablation_effects.csv",
+    "synthetic_baseline_rows.csv",
+    "synthetic_sensitivity.csv",
+    "synthetic_dem_sensitivity.csv",
+    "synthetic_validation_table.md",
+    "synthetic_validation_summary.png",
+    "synthetic_sensitivity.png"
+  ]
+}
