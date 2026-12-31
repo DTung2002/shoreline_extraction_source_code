@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = ROOT / "docs" / "paper" / "other" / "batch_cases_2026.csv"
+DEFAULT_MANIFEST = ROOT / "config" / "batch_cases_2026.csv"
 DEFAULT_OUTPUT_ROOT = ROOT / "data" / "output_batch"
 CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 PIPELINE_MODULE = "src.pipeline.run_water_detection"

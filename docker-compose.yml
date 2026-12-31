@@ -55,7 +55,7 @@ services:
       - scripts/run_batch_pipeline.py
     command:
       - --manifest
-      - /app/docs/paper/other/batch_cases_2026.csv
+      - /app/config/batch_cases_2026.csv
       - --output-root
       - /app/data/output_batch
       - --resume

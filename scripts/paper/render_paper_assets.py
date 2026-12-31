@@ -26,7 +26,7 @@ OUTPUT_ROOT = ROOT / "data" / "output"
 POST_ROOT = OUTPUT_ROOT / "postprocessing"
 PNG_ROOT = POST_ROOT / "png"
 JSON_ROOT = POST_ROOT / "json"
-PAPER_ROOT = ROOT / "docs" / "paper"
+PAPER_ROOT = ROOT / "data" / "paper"
 FIGURE_ROOT = PAPER_ROOT / "figures"
 TABLE_ROOT = PAPER_ROOT / "tables"
 

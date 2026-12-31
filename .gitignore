@@ -18,30 +18,24 @@ tmp_*.png
 !/.env.copernicus.example
 !/.env.example
 
-# Acquired scenes, DEMs, caches, intermediate rasters, and run outputs
-/data/
+# Acquired scenes, DEMs, caches, intermediate rasters, and run outputs.
+# Keep only the seven rendered paper figures under data/paper/figures/.
+/data/*
+!/data/paper/
+/data/paper/*
+!/data/paper/figures/
+/data/paper/figures/*
+!/data/paper/figures/fig01_study_area_and_data.png
+!/data/paper/figures/fig02_processing_workflow.png
+!/data/paper/figures/fig03_representative_outputs.png
+!/data/paper/figures/fig04_method_and_tide_comparison.png
+!/data/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png
+!/data/paper/figures/fig06_operational_upgrade_framework.png
+!/data/paper/figures/fig07_four_case_awei_evidence.png
 
-# Keep the paper source package, but not generated previews or working exports
-/docs/*
-!/docs/paper/
-/docs/paper/*
-!/docs/paper/**
-/docs/paper/paper_preview.html
-/docs/paper/paper_4part_preview.html
+# Manuscripts, paper figures, and generated documentation are maintained locally
+# and are not part of the public source repository.
+/docs/
 
-# Keep only the seven code-rendered publication figures. Ignore source images,
-# alternate drafts, and one-off exports placed beside them.
-/docs/paper/figures/*
-!/docs/paper/figures/fig01_study_area_and_data.png
-!/docs/paper/figures/fig02_processing_workflow.png
-!/docs/paper/figures/fig03_representative_outputs.png
-!/docs/paper/figures/fig04_method_and_tide_comparison.png
-!/docs/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png
-!/docs/paper/figures/fig06_operational_upgrade_framework.png
-!/docs/paper/figures/fig07_four_case_awei_evidence.png
-
-# Local generated evidence packages and document exports
-/docs/paper/other/output/
-/docs/paper/other/.output_pruned/
-/docs/paper/other/generated/
+# Local generated document exports
 /docx/

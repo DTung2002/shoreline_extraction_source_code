@@ -968,9 +968,9 @@ def copy_paper_assets(cases: list[dict]) -> None:
         "fig07_four_case_awei_evidence.png",
     )
     for name in figure_names:
-        copy_file(ROOT / "docs" / "paper" / "figures" / name, f"paper_{name}")
-    copy_file(ROOT / "docs" / "paper" / "asset_manifest.json", "paper_asset_manifest.json")
-    table_root = ROOT / "docs" / "paper" / "tables"
+        copy_file(ROOT / "data" / "paper" / "figures" / name, f"paper_{name}")
+    copy_file(ROOT / "data" / "paper" / "asset_manifest.json", "paper_asset_manifest.json")
+    table_root = ROOT / "data" / "paper" / "tables"
     table_blocks = ["# Paper tables 2026\n"]
     for table_path in sorted(table_root.glob("table*.md")):
         table_blocks.append(f"<!-- source: {table_path.name} -->\n\n{table_path.read_text(encoding='utf-8').rstrip()}\n")

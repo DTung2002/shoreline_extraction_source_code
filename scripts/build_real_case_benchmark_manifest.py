@@ -18,7 +18,7 @@ from pathlib import Path
 from rasterio.transform import Affine
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CASE_MANIFEST = ROOT / "docs" / "paper" / "other" / "batch_cases_2026.csv"
+DEFAULT_CASE_MANIFEST = ROOT / "config" / "batch_cases_2026.csv"
 DEFAULT_CASES_ROOT = ROOT / "data" / "output_batch"
 DEFAULT_OUTPUT_MANIFEST = ROOT / "docs" / "paper" / "other" / "external_baseline_manifest_2026.csv"
 DEFAULT_OUTPUT_ROOT = ROOT / "data" / "output" / "external_baseline_benchmark"

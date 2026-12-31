@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY scripts/ ./scripts/
-COPY docs/paper/other/ ./docs/paper/other/
+COPY config/batch_cases_2026.csv ./config/batch_cases_2026.csv
 
 # GDAL env for rasterio
 ENV GDAL_CACHEMAX=256

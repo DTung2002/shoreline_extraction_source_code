@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT = ROOT / "docs" / "paper" / "figures" / "four_case_processing_outputs.png"
+DEFAULT_OUTPUT = ROOT / "data" / "paper" / "figures" / "four_case_processing_outputs.png"
 CASE_NAMES = ("case_A", "case_B", "case_C", "case_D")
 
 COLORS = {
