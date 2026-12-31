@@ -33,6 +33,19 @@ tmp_*.png
 !/data/paper/figures/fig06_operational_upgrade_framework.png
 !/data/paper/figures/fig07_four_case_awei_evidence.png
 
+# Curated paper result tables and synthetic-run provenance.
+!/data/paper/results/
+/data/paper/results/*
+!/data/paper/results/four_case_run_inventory_2026.csv
+!/data/paper/results/coastsat_pipeline_structure_only_2026.csv
+!/data/paper/results/synthetic_validation_rows.csv
+!/data/paper/results/synthetic_validation_summary.csv
+!/data/paper/results/synthetic_ablation_effects.csv
+!/data/paper/results/synthetic_baseline_rows.csv
+!/data/paper/results/synthetic_sensitivity.csv
+!/data/paper/results/synthetic_dem_sensitivity.csv
+!/data/paper/results/synthetic_validation_manifest.json
+
 # Manuscripts, paper figures, and generated documentation are maintained locally
 # and are not part of the public source repository.
 /docs/
