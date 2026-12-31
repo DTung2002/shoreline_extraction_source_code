@@ -19,7 +19,7 @@ tmp_*.png
 !/.env.example
 
 # Acquired scenes, DEMs, caches, intermediate rasters, and run outputs.
-# Keep only the seven rendered paper figures under data/paper/figures/.
+# Keep the five figures used by the attached paper and selected result tables.
 /data/*
 !/data/paper/
 /data/paper/*
@@ -27,17 +27,20 @@ tmp_*.png
 /data/paper/figures/*
 !/data/paper/figures/fig01_study_area_and_data.png
 !/data/paper/figures/fig02_processing_workflow.png
-!/data/paper/figures/fig03_representative_outputs.png
+!/data/paper/figures/fig03_synthetic_cloud_gap_validation.png
 !/data/paper/figures/fig04_method_and_tide_comparison.png
 !/data/paper/figures/fig05_tidal_sensitivity_and_uncertainty.png
-!/data/paper/figures/fig06_operational_upgrade_framework.png
-!/data/paper/figures/fig07_four_case_awei_evidence.png
 
 # Curated paper result tables and synthetic-run provenance.
 !/data/paper/results/
 /data/paper/results/*
 !/data/paper/results/four_case_run_inventory_2026.csv
+!/data/paper/results/four_case_slope_sensitivity_2026.csv
 !/data/paper/results/coastsat_pipeline_structure_only_2026.csv
+!/data/paper/results/runtime_replay_case_summary_2026.csv
+!/data/paper/results/runtime_replay_event_summary_2026.csv
+!/data/paper/results/runtime_replay_provenance_summary_2026.csv
+!/data/paper/results/runtime_guide_decisions_2026.csv
 !/data/paper/results/synthetic_validation_rows.csv
 !/data/paper/results/synthetic_validation_summary.csv
 !/data/paper/results/synthetic_ablation_effects.csv
