@@ -1,5 +1,0 @@
-scene_id,scene_path,truth_geojson,reference_geojson,predicted_geojson,aoi_geojson
-case_A,/path/to/sentinel2_case_A,/path/to/survey_case_A.geojson,,,
-case_B,/path/to/sentinel2_case_B,/path/to/survey_case_B.geojson,,,
-case_C,/path/to/sentinel2_case_C,/path/to/survey_case_C.geojson,,,
-case_D,/path/to/sentinel2_case_D,/path/to/survey_case_D.geojson,,,
